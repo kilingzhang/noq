@@ -780,6 +780,9 @@ pub struct RttEstimator {
     var: Duration,
     /// The minimum RTT seen in the connection, ignoring ack delay.
     min: Duration,
+    /// Kong: the most recent RTT sample less the peer's ack delay, as the
+    /// smoothed RTT takes it. Zero until the first sample.
+    sample: Duration,
 }
 
 impl RttEstimator {
@@ -789,6 +792,7 @@ impl RttEstimator {
             smoothed: None,
             var: initial_rtt / 2,
             min: initial_rtt,
+            sample: Duration::ZERO,
         }
     }
 
@@ -830,6 +834,12 @@ impl RttEstimator {
         self.min
     }
 
+    /// Kong: the most recent RTT sample less the peer's ack delay; zero
+    /// before the first sample.
+    pub fn sample(&self) -> Duration {
+        self.sample
+    }
+
     /// PTO computed as described in RFC9002#6.2.1.
     pub(crate) fn pto_base(&self) -> Duration {
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
@@ -851,10 +861,12 @@ impl RttEstimator {
             let var_sample = smoothed.abs_diff(adjusted_rtt);
             self.var = (3 * self.var + var_sample) / 4;
             self.smoothed = Some((7 * smoothed + adjusted_rtt) / 8);
+            self.sample = adjusted_rtt;
         } else {
             self.smoothed = Some(self.latest);
             self.var = self.latest / 2;
             self.min = self.latest;
+            self.sample = self.latest;
         }
     }
 }

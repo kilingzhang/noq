@@ -217,6 +217,9 @@ impl core::fmt::Debug for FrameStats {
 pub struct PathStats {
     /// Current best estimate of this connection's latency (round-trip-time).
     pub rtt: Duration,
+    /// Kong: the most recent RTT sample on this path, less the peer's ack
+    /// delay, before smoothing. Zero before the first sample.
+    pub rtt_sample: Duration,
     /// Statistics about datagrams and bytes sent on this path.
     pub udp_tx: UdpStats,
     /// Statistics about datagrams and bytes received on this path.
@@ -327,6 +330,7 @@ impl core::ops::Add<PathStats> for ConnectionStats {
         // rtt, cwnd and current_mtu fields.
         let PathStats {
             rtt: _,
+            rtt_sample: _,
             udp_tx,
             udp_rx,
             frame_tx,
@@ -365,6 +369,7 @@ impl core::ops::AddAssign<PathStats> for ConnectionStats {
         // rtt, cwnd and current_mtu fields.
         let PathStats {
             rtt: _,
+            rtt_sample: _,
             udp_tx: path_udp_tx,
             udp_rx: path_udp_rx,
             frame_tx: path_frame_tx,
