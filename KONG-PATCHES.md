@@ -1,0 +1,64 @@
+# Kong patches to noq-proto 1.5.0
+
+Branch `kong-1.5` is upstream `noq-proto-v1.5.0` plus the commits above it, one
+change at a time. Kong's network crate (`internal/irohp2p/rust` in the Kong
+repository) builds against it through `[patch.crates-io]`, with the commit
+it uses pinned in `Cargo.toml` and `Cargo.lock`. The list below describes
+the patch set the branch carries now; the commits are the history of each
+change.
+
+## Keeping it
+
+- **Never move what Kong pins.** Every commit Kong uses is tagged
+  `kong-1.5.N`. Do not force-push `kong-1.5` and do not delete a tag: an old
+  Kong release must still build.
+- **Change a patch**: commit on `kong-1.5`, push, tag the new head
+  `kong-1.5.<N+1>`, then bump the pin in Kong. Push the fork before the
+  Kong commit that pins it.
+- **Upgrade to a new upstream release** (`git fetch upstream --tags`): start
+  `kong-<new version>` from the new tag and `git cherry-pick noq-proto-v1.5.0..kong-1.5`,
+  resolving conflicts patch by patch. A patch upstream has since made
+  unnecessary drops out here, and a conflict shows a patch that no longer
+  fits. Build and run the mesh gate in Kong, tag `kong-<new version>.1`, then
+  bump the pin. The old branch stays as it is.
+- **Work on it from Kong**: put a path override in
+  `internal/irohp2p/rust/.cargo/config.toml` (ignored by git), see
+  `docs/specs/mesh-network.md`, edit the checkout of this repository, and
+  push before pinning.
+
+## Patches
+
+1. **Each path's raw RTT sample** (`RttEstimator::sample` in
+   `noq-proto/src/connection/paths.rs`, `PathStats::rtt_sample` in
+   `noq-proto/src/connection/stats.rs`, filled by `Connection::path_stats`). It is the
+   most recent RTT sample less the peer's ack delay, exactly as the smoothed
+   RTT takes it. Kong's path selector (`internal/irohp2p/rust/src/path_select.rs`)
+   uses the lowest sample of the last 10 s as a path's delay: the smoothed
+   RTT of a path that carries only a probe a second keeps late samples for
+   many seconds, and acknowledgements that come back over a lossy path run
+   late most of the time, so judged by the smoothed RTT the link stayed on a
+   lossy road or missed a recovered one.
+2. **Only a received packet keeps the connection alive**
+   (`Connection::permit_conn_idle_reset` in `noq-proto/src/connection/mod.rs`, used by
+   the packet builder in `noq-proto/src/connection/packet_builder.rs`). RFC 9000
+   §10.1 restarts the idle timer with the first ack-eliciting packet sent
+   since the last one received. Upstream tracked that per path, and every
+   new path starts allowed, so each path iroh opened on a dead link (its
+   road retries, holepunching) restarted the connection's idle timer: a
+   link whose every road had died stayed up for up to 45 s instead of
+   10 s. The connection-wide permission is now one flag, set on receive and
+   cleared by the first ack-eliciting send on any path; each path's own
+   idle timer still restarts per path.
+3. **A quiet path keeps its measured capacity**
+   (`Bbr3::on_end_acks` in `noq-proto/src/congestion/bbr3/mod.rs`, with the unit test
+   `quiet_path_keeps_its_bandwidth`). BBRv3 ignores the delivery rate of
+   packets sent while the sender had too little data to fill the path
+   (application limited). Upstream cleared that mark once the marked data
+   was delivered and set it again only on the next acknowledgement, so on a
+   path carrying only a probe a second every other probe went out unmarked,
+   its rate of a packet a second became the path's capacity within a few
+   seconds, and the first requests after a pause, or several sent together,
+   were paced at a few kbit/s and took 10 to 37 round trips. The mark is
+   now set again in the same acknowledgement batch while the path is still
+   short of data, as the draft's `CheckIfApplicationLimited` does before
+   every send.
