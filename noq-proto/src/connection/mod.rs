@@ -234,6 +234,10 @@ pub struct Connection {
     receiving_ecn: bool,
     /// Number of packets authenticated
     total_authed_packets: u64,
+    /// Kong patch: whether the next ack-eliciting packet sent on any path may
+    /// restart the connection idle timer (RFC 9000 §10.1: only the first one
+    /// since the last packet received).
+    permit_conn_idle_reset: bool,
 
     //
     // ObservedAddr
@@ -413,6 +417,7 @@ impl Connection {
 
             receiving_ecn: false,
             total_authed_packets: 0,
+            permit_conn_idle_reset: true,
 
             next_observed_addr_seq_no: 0u32.into(),
 
@@ -910,7 +915,12 @@ impl Connection {
     /// The extension is at most [`MAX_THREE_PTO`].
     ///
     /// The timer only applies for non-closed, multiplath-negotiated connections.
-    fn rearm_path_max_idle_timer(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
+    pub(super) fn rearm_path_max_idle_timer(
+        &mut self,
+        now: Instant,
+        space: SpaceKind,
+        path_id: PathId,
+    ) {
         let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
 
         if self.state.is_closed() || !self.is_multipath_negotiated() {
@@ -3827,6 +3837,7 @@ impl Connection {
         self.reset_keep_alive(path_id, now);
         self.reset_idle_timeout(now, space_id, path_id);
         self.path_data_mut(path_id).permit_idle_reset = true;
+        self.permit_conn_idle_reset = true;
 
         // Do not process ECN for off-path packets. If this is a migration we'll get ECN
         // back once we've migrated.
@@ -3891,7 +3902,13 @@ impl Connection {
     /// Without multipath there is only the connection-wide idle timeout. When multipath is
     /// enabled there is an additional per-path idle timeout.
     fn reset_idle_timeout(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
-        // First reset the global idle timeout.
+        self.reset_conn_idle_timeout(now, space);
+        // Now handle the per-path state.
+        self.rearm_path_max_idle_timer(now, space, path_id);
+    }
+
+    /// Resets the connection-wide idle timeout.
+    pub(super) fn reset_conn_idle_timeout(&mut self, now: Instant, space: SpaceKind) {
         if let Some(timeout) = self.idle_timeout {
             if self.state.is_closed() {
                 self.timers
@@ -3908,9 +3925,6 @@ impl Connection {
                 );
             }
         }
-
-        // Now handle the per-path state.
-        self.rearm_path_max_idle_timer(now, space, path_id);
     }
 
     /// Resets both the [`ConnTimer::KeepAlive`] and [`PathTimer::PathKeepAlive`] timers
