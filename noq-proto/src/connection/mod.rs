@@ -783,6 +783,45 @@ impl Connection {
         }));
     }
 
+    /// Answers the peer's PATH_ABANDON for a path none of whose packets arrived here.
+    ///
+    /// The peer opened the path on a road that does not work. It drains the path and allows
+    /// another path id only once we abandon the path as well, and so do we. Without this every
+    /// attempt on such a road used up one path id of both sides for good, and after
+    /// `max_concurrent_multipath_paths` attempts the connection could open no path at all.
+    fn confirm_unknown_path_abandoned(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        error_code: TransportErrorCode,
+    ) {
+        trace!(%path_id, "peer abandoned a path we never saw");
+        self.abandoned_paths.insert(path_id);
+
+        // The path's CIDs need not reach the peer any more.
+        let space = &mut self.spaces[SpaceId::Data];
+        space.pending.new_cids.retain(|cid| cid.path_id != path_id);
+        for path_space in space.iter_paths_mut() {
+            for sent_packet in path_space.sent_packets.values_mut() {
+                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
+                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
+                }
+            }
+        }
+        space.pending.path_abandon.insert(path_id, error_code);
+
+        // Packets of the path may still be on their way: keep its CIDs for as long as those of
+        // any abandoned path. There is no RTT estimate for it, so the initial one is used.
+        let rtt = RttEstimator::new(self.config.initial_rtt);
+        let pto = rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::PathDrained),
+            now + 3 * pto,
+            self.qlog.with_time(now),
+        );
+        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+    }
+
     /// Gets the [`PathData`] for a known [`PathId`].
     ///
     /// Will panic if the path_id does not reference any known path.
@@ -2641,7 +2680,10 @@ impl Connection {
                                     );
                                 }
                             }
-                            self.discard_path(path_id, now);
+                            // A path only the peer knew of has no other state.
+                            if self.paths.contains_key(&path_id) {
+                                self.discard_path(path_id, now);
+                            }
                         }
                     }
                 }
@@ -5397,6 +5439,14 @@ impl Connection {
                     error_code,
                 }) => {
                     span.record("path", tracing::field::display(&path_id));
+                    if self.is_multipath_negotiated()
+                        && path_id <= self.local_max_path_id
+                        && !self.paths.contains_key(&path_id)
+                        && !self.abandoned_paths.contains(&path_id)
+                    {
+                        self.confirm_unknown_path_abandoned(now, path_id, error_code);
+                        continue;
+                    }
                     match self.close_path_inner(
                         now,
                         path_id,

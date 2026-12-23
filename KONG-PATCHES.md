@@ -74,3 +74,16 @@ change.
    the path's capacity, sank to about one datagram per timer step (43 KB/s at
    80 ms on a path that carried 2.5 MB/s) and never left it. Credit earned
    while the pacer itself held data back is now kept, up to 50 ms of it.
+5. **A road that does not work gives its path id back**
+   (`Connection::confirm_unknown_path_abandoned` in
+   `noq-proto/src/connection/mod.rs`, with the unit test
+   `failed_paths_do_not_use_up_path_ids`). A connection may have
+   `max_concurrent_multipath_paths` paths, and a side allows a new path id
+   only when the other one confirms that a path is abandoned. Upstream
+   ignores the PATH_ABANDON of a path none of whose packets arrived, so
+   every attempt to open a path on a road that is down used up one path id
+   of both sides for good. iroh tries each missing road every 5 s, so a
+   connection of 16 paths could open none at all after about a minute and a
+   half beside a dead road, and each road it lost from then on stayed lost
+   until the connection ended. The PATH_ABANDON of an unknown path is now
+   answered and gives its id back. Both devices need the patch.

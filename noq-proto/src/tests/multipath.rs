@@ -2736,3 +2736,64 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
 
     Ok(())
 }
+
+/// Roads that never reach the peer do not use up the connection's path ids.
+///
+/// The peer hears of such a path only when it is abandoned. It has to confirm
+/// that and allow a new path id, or a connection that keeps trying a road that
+/// is down can open no path at all once it tried as often as it may have paths.
+#[test]
+fn failed_paths_do_not_use_up_path_ids() -> TestResult {
+    let _guard = subscribe();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let blocked = ManyToManyRouting::from_routes(
+        [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+        [(Pair::SERVER_ADDR, 0), (server_addr_two, 0)],
+    );
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .disable_mtud_discovery()
+        .with_routes(blocked);
+    for cfg in [&mut builder.server_transport_cfg, &mut builder.client_transport_cfg] {
+        cfg.default_path_max_idle_timeout(Some(Duration::from_secs(6)));
+        cfg.max_concurrent_multipath_paths(4);
+    }
+    let mut pair = builder.connect();
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: Some(client_addr_two.ip()),
+    };
+
+    for attempt in 0..20 {
+        let path_id = pair
+            .open_path(Client, network_path, PathStatus::Available)
+            .unwrap_or_else(|e| panic!("attempt {attempt}: {e}"));
+        pair.drive();
+        pair.ping_path(Client, PathId::ZERO)?;
+        pair.drive();
+        pair.drive_until_timer(Client, Timer::PerPath(path_id, PathTimer::PathIdle));
+        pair.drive();
+        assert_matches!(
+            pair.poll(Client),
+            Some(Event::Path(PathEvent::Abandoned { id, .. })) if id == path_id
+        );
+        while pair.poll(Client).is_some() {}
+        while pair.poll(Server).is_some() {}
+        assert!(!pair.is_closed(Client) && !pair.is_closed(Server));
+    }
+
+    // The road is back.
+    pair.routes = ManyToManyRouting::from_routes(
+        [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+        [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+    )
+    .into();
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id, .. })) if id == path_id
+    );
+    Ok(())
+}
