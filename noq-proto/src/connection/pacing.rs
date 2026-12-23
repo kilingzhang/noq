@@ -21,6 +21,9 @@ pub(super) struct Pacer {
     tokens: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
+    /// Set while [`Self::delay_at_rate`] holds a datagram back: the time until the next call is
+    /// then time the sender waited for the pacer, not time it had nothing to send.
+    waiting: bool,
 }
 
 /// Inputs a window-derived [`Pacer::capacity`] was calculated from.
@@ -49,6 +52,7 @@ impl Pacer {
             tokens: capacity,
             max_bytes_per_second,
             prev: now,
+            waiting: false,
         }
     }
 
@@ -191,18 +195,33 @@ impl Pacer {
         });
         let new_tokens = (rate as f64 * time_elapsed.as_secs_f64()) as u64;
 
+        // The burst budget keeps an idle sender from saving up credit. A sender that waited for
+        // the pacer keeps what it earned meanwhile, however late its timer woke it: timers run
+        // in steps of 15.6 ms on Windows, longer than the budget lasts. Losing the rest would
+        // send less than `rate`, a controller that measures its own rate would take that for the
+        // path's capacity, and the rate would sink to one datagram per timer step and stay there.
+        let limit = match self.waiting {
+            true => {
+                let waited = Ord::min(time_elapsed, MAX_TIMER_DELAY);
+                let earned = (rate as f64 * waited.as_secs_f64()) as u64;
+                self.capacity.saturating_add(earned)
+            }
+            false => self.capacity,
+        };
+
         // Advance `prev` only once whole bytes have been earned, so elapsed time too short to
         // pay for a single byte is carried over rather than discarded. Without this, a slow
         // rate polled frequently would never accumulate anything.
         if new_tokens > 0 {
-            self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
+            self.tokens = self.tokens.saturating_add(new_tokens).min(limit);
             self.prev = now;
         }
 
         // Capped at the burst budget so that a `bytes_to_send` exceeding the whole bucket is
         // still released eventually, rather than waiting for a level the bucket never reaches.
         let target = Ord::min(bytes_to_send, self.capacity);
-        if self.tokens >= target {
+        self.waiting = self.tokens < target;
+        if !self.waiting {
             return None;
         }
 
@@ -270,6 +289,12 @@ const TARGET_BURST_INTERVAL: Duration = Duration::from_millis(2);
 ///
 /// Takes precedence over [`MIN_BURST_SIZE`].
 const MAX_BURST_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Longest wait for a pacing timer whose credit is kept in full
+///
+/// Two timer steps on Windows and some load on top. A longer gap is a computer that slept or
+/// stood still, and what the path carried before says little about it now.
+const MAX_TIMER_DELAY: Duration = Duration::from_millis(50);
 
 /// Minimum number of datagrams to batch together, so long as we won't have to wait for more than
 /// [`MAX_BURST_INTERVAL`]
@@ -692,6 +717,72 @@ mod tests {
             resume_after,
             Duration::from_secs_f64(deficit as f64 / RATE as f64)
         );
+    }
+
+    /// A computer whose timers run in coarse steps, as Windows does by default, still sends at
+    /// the controller's rate: the credit earned while a timer was late is not lost.
+    #[test]
+    fn late_timers_do_not_lower_the_rate() {
+        let mtu = 1452;
+        let rtt = Duration::from_millis(80);
+        for step in [Duration::from_micros(15_625), Duration::from_micros(31_250)] {
+            for rate in [50_000, 100_000, 400_000, 2_500_000] {
+                let start = Instant::now();
+                let window = rate / 5;
+                let metrics = paced_metrics(window, rate, 2 * u64::from(mtu));
+                let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+                let time = Duration::from_secs(10);
+                let (mut now, mut sent) = (start, 0);
+                while now < start + time {
+                    match pacer.delay(rtt, u64::from(mtu), mtu, now, &metrics) {
+                        None => {
+                            pacer.on_transmit(mtu);
+                            sent += u64::from(mtu);
+                        }
+                        Some(delay) => {
+                            // The timer fires on the first step after it is due.
+                            let due = (now + delay - start).as_nanos();
+                            let steps = due / step.as_nanos() + 1;
+                            now = start + step * u32::try_from(steps).unwrap();
+                        }
+                    }
+                }
+                let paid = rate * time.as_secs();
+                assert!(
+                    sent * 100 >= paid * 97 && sent * 100 <= paid * 103,
+                    "sent {sent} bytes of {paid} at {rate} bytes/s with {step:?} timer steps"
+                );
+            }
+        }
+    }
+
+    /// Neither a pause without data nor a computer that stood still saves up a burst.
+    #[test]
+    fn a_long_gap_does_not_save_up_a_burst() {
+        const RATE: u64 = 1_000_000;
+
+        let mtu = 1452;
+        let rtt = Duration::from_millis(80);
+        let start = Instant::now();
+        let metrics = paced_metrics(200_000, RATE, 2 * u64::from(mtu));
+        let budget = rate_capacity(RATE, mtu);
+
+        // Data ran out while credit was left, then came back a second later.
+        let mut pacer = Pacer::new(rtt, 200_000, mtu, None, start);
+        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, start, &metrics), None);
+        pacer.on_transmit(mtu);
+        let now = start + Duration::from_secs(1);
+        let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
+        assert!(
+            burst <= budget + u64::from(mtu),
+            "burst of {burst} bytes after a pause"
+        );
+
+        // The pacer held data back when the computer went to sleep for a minute.
+        let now = now + Duration::from_secs(60);
+        let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
+        let most = budget + RATE * MAX_TIMER_DELAY.as_millis() as u64 / 1000 + u64::from(mtu);
+        assert!(burst <= most, "burst of {burst} bytes after a sleep");
     }
 
     #[test]

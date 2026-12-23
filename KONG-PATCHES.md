@@ -63,3 +63,14 @@ change.
    now set again in the same acknowledgement batch while the path is still
    short of data, as the draft's `CheckIfApplicationLimited` does before
    every send.
+4. **A late timer does not lower the sending rate**
+   (`Pacer::delay_at_rate` in `noq-proto/src/connection/pacing.rs`, with the
+   unit tests `late_timers_do_not_lower_the_rate` and
+   `a_long_gap_does_not_save_up_a_burst`). The pacer keeps at most 10 ms of
+   sending credit, and Windows wakes a sleeping thread in steps of 15.6 ms,
+   so a sender there lost credit on every wait. On a fast path the
+   acknowledgements that come back wake it often enough. Once a slow spell
+   had lowered the rate they no longer did: BBRv3 measured the lost credit as
+   the path's capacity, sank to about one datagram per timer step (43 KB/s at
+   80 ms on a path that carried 2.5 MB/s) and never left it. Credit earned
+   while the pacer itself held data back is now kept, up to 50 ms of it.
