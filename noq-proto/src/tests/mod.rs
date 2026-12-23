@@ -3387,6 +3387,18 @@ fn blackhole_after_mtu_change_repairs_itself() {
     // The whole packet arrived in the end
     assert_eq!(buf.len(), 1300);
 
+    // The tail-loss probes carry the lost data in small packets, so each payload loses one large
+    // packet. A few more reveal the black hole.
+    for _ in 0..4 {
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s).write(&payload).unwrap();
+        assert!(
+            !pair.drive_bounded(100),
+            "Connections never reached an idle state"
+        );
+        assert_eq!(stream_chunks(pair.server_recv(server_ch, s)).len(), 1300);
+    }
+
     // Sanity checks (black hole detected after 3 lost packets)
     let client_path_stats = pair
         .client_conn_mut(client_ch)

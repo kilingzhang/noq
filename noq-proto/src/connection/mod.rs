@@ -1268,10 +1268,16 @@ impl Connection {
 
         // Status preference does not apply during the handshake.
         let status_allows_data = is_handshaking
-            || match status {
-                PathStatus::Available => true,
-                PathStatus::Backup => !have_validated_status_available_space,
+            || match (self.spare_for_silent_paths(), status) {
+                (Some(spare), _) => path_id == spare,
+                (None, PathStatus::Available) => true,
+                (None, PathStatus::Backup) => !have_validated_status_available_space,
             };
+        let may_ack = can_send_data
+            && (status_allows_data
+                || self.spaces[SpaceId::Data]
+                    .path_space(path_id)
+                    .is_some_and(|pns| pns.ack_here));
 
         // CONNECTION_CLOSE is allowed to be sent on a non-validated
         // path. Particularly during the handshake we want to send it before the
@@ -1296,9 +1302,51 @@ impl Connection {
             is_abandoned,
             can_send_data,
             status_allows_data,
+            may_ack,
             may_send_close,
             may_self_abandon,
         }
+    }
+
+    /// The backup path that carries the data while every available path is silent.
+    ///
+    /// A path whose probe timeout expired may have lost one packet or may be gone, and only an
+    /// answer tells which. The application learns of a dead path from its idle timeout, seconds
+    /// later. Until an answer comes, a backup path that does answer carries the data, and the
+    /// available path carries its probes: the first acknowledgement on it brings the data back.
+    ///
+    /// Acknowledgements of the backup path's own keep-alives travel over the peer's available path,
+    /// so on a silent road they go missing although the backup works. What arrived on it since its
+    /// last timeout counts as an answer.
+    ///
+    /// After a single timeout that is only worth it when the backup path answers sooner than the
+    /// next probe would.
+    fn spare_for_silent_paths(&self) -> Option<PathId> {
+        let usable = |status| {
+            self.paths.iter().filter(move |(path_id, path)| {
+                path.data.validated
+                    && path.data.local_status() == status
+                    && self.remote_cids.contains_key(path_id)
+                    && !self.abandoned_paths.contains(path_id)
+            })
+        };
+        let (path_id, silent) = usable(PathStatus::Available)
+            .map(|(path_id, path)| (*path_id, path.data.silence()))
+            .min_by_key(|(_, silence)| *silence)
+            .filter(|(_, silence)| *silence > 0)?;
+        let (spare, path) = usable(PathStatus::Backup)
+            .map(|(path_id, path)| {
+                let unheard = if path.data.heard {
+                    0
+                } else {
+                    path.data.silence()
+                };
+                (path_id, path, unheard)
+            })
+            .filter(|(_, _, unheard)| *unheard < silent)
+            .min_by_key(|(_, path, unheard)| (*unheard, path.data.silence(), path.data.rtt.get()))
+            .map(|(path_id, path, _)| (path_id, path))?;
+        (silent > 1 || path.data.rtt.get() <= self.pto(SpaceKind::Data, path_id)).then_some(*spare)
     }
 
     fn build_transmit(&mut self, path_id: PathId, transmit: TransmitBuf<'_>) -> Transmit {
@@ -1576,6 +1624,9 @@ impl Connection {
                     // We always send a loss probe or space-specific probing if the path is
                     // not abandoned.
                     true
+                } else if scheduling_info.may_ack && can_send.acks {
+                    // Usually the best path for data, which the peer hears best.
+                    true
                 } else if scheduling_info.can_send_data && can_send.space_specific {
                     // Other space-specific frames are only sent if the path is validated.
                     true
@@ -1646,10 +1697,16 @@ impl Connection {
                     // Ensure we have something to send for a tail-loss probe.
                     let request_immediate_ack =
                         space_id == SpaceId::Data && self.peer_supports_ack_frequency();
+                    let may_send_data =
+                        scheduling_info.can_send_data && scheduling_info.status_allows_data;
+                    let stream_data_waits =
+                        space_id == SpaceId::Data && self.streams.can_send_any_stream_data();
                     self.spaces[space_id].queue_tail_loss_probe(
                         path_id,
                         request_immediate_ack,
-                        &self.streams,
+                        may_send_data,
+                        stream_data_waits,
+                        &mut self.streams,
                     );
 
                     self.spaces[space_id].for_path(path_id).loss_probes -= 1; // needs_loss_probe ensures loss_probes > 0
@@ -3134,6 +3191,8 @@ impl Connection {
             }
         }
 
+        self.spaces[space].for_path(path).update_unanswered_since();
+
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, path, true);
 
@@ -3346,9 +3405,36 @@ impl Connection {
         };
         let pns = self.spaces[space].for_path(path_id);
         pns.loss_probes = pns.loss_probes.saturating_add(count);
+        pns.unanswered_since = None;
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
+        path_data.heard = false;
+        let first = path_data.pto_count == 1;
+
+        // Another path carries the data now: it takes along what this one still owes. A single
+        // timeout may come from one lost packet, so a large transfer hands over only its start.
+        if space == SpaceId::Data && !self.scheduling_info(path_id).status_allows_data {
+            let per_stream = if first { FIRST_HANDOVER } else { u64::MAX };
+            self.spaces[space].requeue_path(path_id, per_stream, &mut self.streams);
+        }
         self.set_loss_detection_timer(now, path_id);
+    }
+
+    /// Notes that stream data arrived on a path.
+    ///
+    /// Data on a path the peer itself marked as a backup means its available path fell silent. The
+    /// two directions of a road mostly fail together, so this side uses the same path for its
+    /// acknowledgements at once, and for its data until it hears from its own available path.
+    fn on_stream_data_over(&mut self, path_id: PathId) {
+        if self.path_data(path_id).remote_status() != Some(PathStatus::Backup) {
+            return;
+        }
+        self.spaces[SpaceId::Data].for_path(path_id).ack_here = true;
+        for (id, path) in self.paths.iter_mut() {
+            if *id != path_id && path.data.local_status() == PathStatus::Available {
+                path.data.peer_left = true;
+            }
+        }
     }
 
     /// Detect any lost packets
@@ -3736,12 +3822,17 @@ impl Connection {
                 duration
             };
 
-            let Some(last_ack_eliciting) = pns.time_of_last_ack_eliciting_packet else {
+            // Base the deadline on the first packet that waits for its answer since the last one
+            // or since the last probe, so the PTO doesn't fire before the response has had time
+            // to arrive. The last packet sent would put the deadline off for as long as the
+            // application keeps sending, and a dead path would go unnoticed.
+            let Some(waiting_since) = pns
+                .unanswered_since
+                .or(pns.time_of_last_ack_eliciting_packet)
+            else {
                 continue;
             };
-            // Base the deadline on when the last probe was sent, so the PTO
-            // doesn't fire before the response has had time to arrive.
-            let pto = last_ack_eliciting + duration;
+            let pto = waiting_since + duration;
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 if path.anti_amplification_blocked(1) {
                     // Nothing would be able to be sent.
@@ -3879,6 +3970,8 @@ impl Connection {
         self.reset_keep_alive(path_id, now);
         self.reset_idle_timeout(now, space_id, path_id);
         self.path_data_mut(path_id).permit_idle_reset = true;
+        self.path_data_mut(path_id).peer_left = false;
+        self.path_data_mut(path_id).heard = true;
         self.permit_conn_idle_reset = true;
 
         // Do not process ECN for off-path packets. If this is a migration we'll get ECN
@@ -4260,6 +4353,7 @@ impl Connection {
         let space = &mut self.spaces[space];
         let pns = space.for_path(PathId::ZERO);
         pns.time_of_last_ack_eliciting_packet = None;
+        pns.unanswered_since = None;
         pns.loss_time = None;
         pns.loss_probes = 0;
         let sent_packets = mem::take(&mut pns.sent_packets);
@@ -5104,6 +5198,7 @@ impl Connection {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) => {
+                    self.on_stream_data_over(path_id);
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
@@ -5775,6 +5870,13 @@ impl Connection {
                             .push_back(Event::Path(PathEvent::Established { id: path_id }));
                     }
                     pns.open_status = OpenStatus::Informed;
+                    // The peer drops a status frame for a path it does not know yet.
+                    if is_multipath_negotiated && path.data.local_status() == PathStatus::Backup {
+                        self.spaces[SpaceId::Data]
+                            .pending
+                            .path_status
+                            .insert(path_id);
+                    }
                     if let Some(observed) = path.data.last_observed_addr_report.as_ref() {
                         self.events.push_back(Event::Path(PathEvent::ObservedAddr {
                             id: path_id,
@@ -6068,6 +6170,7 @@ impl Connection {
             // Schedule a Ping for a liveness check.
             if let Some(path_space) = self.spaces[SpaceId::Data].number_spaces.get_mut(&path_id) {
                 path_space.pending_ping = true;
+                path_space.unanswered_since = None;
 
                 if immediate_ack_allowed {
                     path_space.pending_immediate_ack = true;
@@ -6243,10 +6346,8 @@ impl Connection {
         }
 
         // ACK
-        if !scheduling_info.is_abandoned
-            && scheduling_info.can_send_data
-            && scheduling_info.status_allows_data
-        {
+        if !scheduling_info.is_abandoned && scheduling_info.may_ack {
+            space.for_path(path_id).ack_here = false;
             for (path_id, pns) in space
                 .number_spaces
                 .iter_mut()
@@ -7214,6 +7315,13 @@ impl Connection {
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
         if let Some(path) = self.paths.get_mut(&path_id) {
             path.data.status.remote_update(status, status_seq_no);
+            let informed = self.spaces[SpaceId::Data]
+                .path_space(path_id)
+                .is_some_and(|pns| matches!(pns.open_status, OpenStatus::Informed));
+            if !informed {
+                // The application hears of the path first.
+                return;
+            }
         } else {
             debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
         }
@@ -7466,6 +7574,9 @@ struct PathSchedulingInfo {
     ///
     /// Always true during the handshake.
     status_allows_data: bool,
+    /// Whether acknowledgements may be sent on this path: the one for data, and one the peer
+    /// itself turned to because its other path is silent.
+    may_ack: bool,
     /// Whether the path may send a CONNECTION_CLOSE frame.
     ///
     /// This essentially marks this path as the best validated space ID with a fallback
@@ -7737,6 +7848,11 @@ const MIN_IDLE_FOR_FAST_PTO: Duration = Duration::from_secs(25);
 /// If the path or connection idle time is less than [`MIN_IDLE_FOR_FAST_PTO`] then we use
 /// this value to ensure we have plenty of retransmits before we reach the idle time.
 const MAX_PTO_FAST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How much of each stream's data in flight goes to another path after a path's first probe
+/// timeout. Covers what people wait for; a transfer that missed one acknowledgement does not
+/// send everything twice.
+const FIRST_HANDOVER: u64 = 16 * 1024;
 
 /// The RTT threshold above which we cap the PTO interval to 1.5 * smoothed_rtt
 ///

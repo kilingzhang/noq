@@ -314,9 +314,9 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         conn.reset_keep_alive(path_id, now);
         if size != 0 {
             if ack_eliciting {
-                conn.spaces[space_id]
-                    .for_path(path_id)
-                    .time_of_last_ack_eliciting_packet = Some(now);
+                let pns = conn.spaces[space_id].for_path(path_id);
+                pns.time_of_last_ack_eliciting_packet = Some(now);
+                pns.unanswered_since.get_or_insert(now);
                 // Kong patch: a path restarts its own idle timer, but the
                 // connection's restarts only for the first ack-eliciting
                 // packet since anything was received. A new path opened on a

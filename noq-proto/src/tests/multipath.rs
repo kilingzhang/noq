@@ -2755,7 +2755,10 @@ fn failed_paths_do_not_use_up_path_ids() -> TestResult {
         .enable_multipath()
         .disable_mtud_discovery()
         .with_routes(blocked);
-    for cfg in [&mut builder.server_transport_cfg, &mut builder.client_transport_cfg] {
+    for cfg in [
+        &mut builder.server_transport_cfg,
+        &mut builder.client_transport_cfg,
+    ] {
         cfg.default_path_max_idle_timeout(Some(Duration::from_secs(6)));
         cfg.max_concurrent_multipath_paths(4);
     }
@@ -2795,5 +2798,186 @@ fn failed_paths_do_not_use_up_path_ids() -> TestResult {
         pair.poll(Client),
         Some(Event::Path(PathEvent::Established { id, .. })) if id == path_id
     );
+    Ok(())
+}
+
+/// Two roads of 20 ms each way: the first path is available, the second one a backup.
+struct TwoRoads {
+    pair: ConnPair,
+    client: [(SocketAddr, usize); 2],
+    server: [(SocketAddr, usize); 2],
+    backup: PathId,
+}
+
+impl TwoRoads {
+    fn connect() -> TestResult<Self> {
+        let client = [(Pair::CLIENT_ADDR, 0), ("[::1:2]:1".parse()?, 1)];
+        let server = [(Pair::SERVER_ADDR, 0), ("[::2:2]:1".parse()?, 1)];
+        let mut pair = ConnPair::builder()
+            .enable_multipath()
+            .disable_mtud_discovery()
+            .with_routes(ManyToManyRouting::from_routes(client, server))
+            .connect();
+        pair.routes.set_latency(Duration::from_millis(20));
+        let network_path = FourTuple {
+            remote: server[1].0,
+            local_ip: Some(client[1].0.ip()),
+        };
+        let backup = pair.open_path(Client, network_path, PathStatus::Backup)?;
+        pair.drive();
+        pair.set_path_status(Server, backup, PathStatus::Backup)?;
+        pair.drive();
+        for side in [Client, Server] {
+            assert_eq!(
+                pair.remote_path_status(side, backup),
+                Some(PathStatus::Backup)
+            );
+        }
+        for _ in 0..5 {
+            for side in [Client, Server] {
+                pair.ping_path(side, PathId::ZERO)?;
+                pair.ping_path(side, backup)?;
+                pair.drive();
+            }
+        }
+        Ok(Self {
+            pair,
+            client,
+            server,
+            backup,
+        })
+    }
+
+    /// Nothing arrives over the first road any more, in either direction.
+    fn silence_first(&mut self) {
+        self.pair.routes = ManyToManyRouting::from_routes(
+            [(self.client[0].0, 1), self.client[1]],
+            [(self.server[0].0, 1), self.server[1]],
+        )
+        .into();
+        self.pair.routes.set_latency(Duration::from_millis(20));
+    }
+
+    fn restore_first(&mut self) {
+        self.pair.routes = ManyToManyRouting::from_routes(self.client, self.server).into();
+        self.pair.routes.set_latency(Duration::from_millis(20));
+    }
+}
+
+/// Sends a request on a new stream and answers it, and returns how long that took.
+fn request(pair: &mut ConnPair) -> TestResult<Duration> {
+    let start = pair.time;
+    let stream = pair.streams(Client).open(Dir::Bi).unwrap();
+    pair.send_stream(Client, stream).write(b"request")?;
+    pair.send_stream(Client, stream).finish()?;
+    let mut answered = false;
+    for _ in 0..10_000 {
+        pair.drive_client();
+        pair.drive_server();
+        if !answered && pair.streams(Server).accept(Dir::Bi) == Some(stream) {
+            pair.send_stream(Server, stream).write(b"answer")?;
+            pair.send_stream(Server, stream).finish()?;
+            pair.drive_server();
+            answered = true;
+        }
+        if answered {
+            let mut recv = pair.recv_stream(Client, stream);
+            let mut chunks = recv.read(true)?;
+            let got =
+                matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"answer"[..]);
+            let _ = chunks.finalize();
+            if got {
+                return Ok(pair.time - start);
+            }
+        }
+        pair.advance_time();
+        if pair.time - start > Duration::from_secs(5) {
+            break;
+        }
+    }
+    panic!("no answer after {:?}", pair.time - start);
+}
+
+/// When the available path falls silent, the data takes the backup path long before the silent one
+/// is given up, and it returns with the first sign of life.
+#[test]
+fn data_passes_a_silent_path() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = TwoRoads::connect()?;
+    let backup = roads.backup;
+    let steady = request(&mut roads.pair)?;
+    assert!(steady < Duration::from_millis(50), "{steady:?}");
+
+    roads.silence_first();
+    let first = request(&mut roads.pair)?;
+    assert!(first < Duration::from_millis(250), "{first:?}");
+    let next = request(&mut roads.pair)?;
+    assert!(next < Duration::from_millis(100), "{next:?}");
+    assert_eq!(
+        roads.pair.conn(Client).path_status(backup)?,
+        PathStatus::Backup
+    );
+
+    roads.restore_first();
+    let pair = &mut roads.pair;
+    pair.ping_path(Client, PathId::ZERO)?;
+    pair.ping_path(Server, PathId::ZERO)?;
+    pair.drive_bounded(200);
+    let before = pair.path_stats(Client, backup).unwrap().frame_tx.stream;
+    let back = request(pair)?;
+    assert!(back < Duration::from_millis(50), "{back:?}");
+    assert_eq!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream,
+        before
+    );
+    Ok(())
+}
+
+/// A sender that never pauses for a probe timeout still notices that nothing is answered.
+#[test]
+fn steady_sending_notices_a_silent_path() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = TwoRoads::connect()?;
+    roads.silence_first();
+    let pair = &mut roads.pair;
+    let start = pair.time;
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    for round in 1..=50 {
+        pair.send_stream(Client, stream).write(b"x")?;
+        let next = start + Duration::from_millis(10) * round;
+        while pair.time < next {
+            pair.drive_client();
+            pair.drive_server();
+            if pair.streams(Server).accept(Dir::Uni) == Some(stream) {
+                return Ok(());
+            }
+            let now = pair.time;
+            if !pair.advance_time() || pair.time > next {
+                pair.time = now.max(next);
+            }
+        }
+    }
+    panic!("nothing arrived in {:?}", pair.time - start);
+}
+
+/// On the only path, the probe for a lost last packet carries its data: it arrives without waiting
+/// for an acknowledgement to tell what was lost.
+#[test]
+fn probe_carries_the_lost_data() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.drive();
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream).write(b"lost once")?;
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let before = pair.path_stats(Server, PathId::ZERO).unwrap().udp_tx.datagrams;
+    pair.drive_until_timer(Client, Timer::PerPath(PathId::ZERO, PathTimer::LossDetection));
+    pair.drive_client();
+    pair.advance_time();
+    pair.drive_server();
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+    let after = pair.path_stats(Server, PathId::ZERO).unwrap().udp_tx.datagrams;
+    assert!(after <= before + 1, "the server answered before the data came");
     Ok(())
 }

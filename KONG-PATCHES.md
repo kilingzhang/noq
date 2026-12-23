@@ -87,3 +87,35 @@ change.
    half beside a dead road, and each road it lost from then on stayed lost
    until the connection ended. The PATH_ABANDON of an unknown path is now
    answered and gives its id back. Both devices need the patch.
+6. **A silent road's data takes another road at once**
+   (`Connection::spare_for_silent_paths`, `on_loss_detection_timeout` and
+   `on_stream_data_over` in `noq-proto/src/connection/mod.rs`,
+   `PacketSpace::requeue_path` and `queue_tail_loss_probe` in
+   `noq-proto/src/connection/spaces.rs`, with the tests
+   `data_passes_a_silent_path`, `steady_sending_notices_a_silent_path` and
+   `probe_carries_the_lost_data`). iroh marks one path available and the
+   others backup, and moves that mark seconds after a road died. Upstream
+   sent nothing over a backup until then, and what was in flight waited until
+   the dead path was abandoned: with a working road beside it, every request
+   stalled for up to 6.4 s. Now, from the first probe timeout of the available
+   path until its next acknowledgement, a backup path that answers carries the
+   data, and it takes along what is in flight: the first 16 KiB of each stream
+   after one timeout, everything after two. The available path keeps its
+   probes, so it has the data back as soon as it answers. Four changes make
+   this work:
+   - The probe timeout counts from the first packet without an answer, not
+     from the last one sent. A sender that never paused for a whole timeout
+     put it off without end.
+   - The other side acknowledges data from a backup path on that path, and
+     sends its own data there until it hears from its available path. Its
+     acknowledgements used to go down the dead road, so the working one looked
+     dead as well.
+   - A path opened as a backup says so to the peer, which the point above
+     needs. Upstream announced only later changes. The peer's application
+     still hears of the path before it hears of its status.
+   - A probe on the path for data carries the oldest data in flight instead of
+     a ping, so a lost last packet arrives one round trip sooner on a link
+     with one road, too.
+
+   A device without the patch works with one that has it; both need it for the
+   whole effect.

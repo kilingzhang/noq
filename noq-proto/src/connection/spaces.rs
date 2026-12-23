@@ -97,11 +97,16 @@ impl PacketSpace {
     /// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
     /// in-flight data either, we're probably a client guarding against a handshake
     /// anti-amplification deadlock and we just make something up.
+    ///
+    /// Only a path that `may_send_data` puts any of that into its packets, so on another one the
+    /// probe is always a ping.
     pub(super) fn queue_tail_loss_probe(
         &mut self,
         path_id: PathId,
         request_immediate_ack: bool,
-        streams: &StreamsState,
+        may_send_data: bool,
+        stream_data_waits: bool,
+        streams: &mut StreamsState,
     ) {
         if request_immediate_ack {
             // The probe should be ACKed without delay (should only be used in the Data space and
@@ -109,22 +114,15 @@ impl PacketSpace {
             self.for_path(path_id).pending_immediate_ack = true;
         }
 
-        // We prefer to send new data to make most efficient use of bandwidth.
-        if !self.pending.is_empty(streams) {
-            // There's real data to send here, no need to make something up
-            return;
-        }
+        if may_send_data {
+            // We prefer to send new data to make most efficient use of bandwidth.
+            if !self.pending.is_empty(streams) || stream_data_waits {
+                // There's real data to send here, no need to make something up
+                return;
+            }
 
-        // Retransmit data from the oldest in-flight data from any path
-        for packet in self
-            .number_spaces
-            .values_mut()
-            .flat_map(|s| s.sent_packets.values_mut())
-        {
-            if !packet.retransmits.is_empty(streams) {
-                // Remove retransmitted data from the old packet so we don't end up retransmitting
-                // it *again* even if the copy we're sending now gets acknowledged.
-                self.pending |= mem::take(&mut packet.retransmits);
+            // Retransmit the oldest in-flight data of this path, or else of any path.
+            if self.requeue_oldest(Some(path_id), streams) || self.requeue_oldest(None, streams) {
                 return;
             }
         }
@@ -134,6 +132,63 @@ impl PacketSpace {
         // anti-amplification.
         if !self.for_path(path_id).pending_immediate_ack {
             self.for_path(path_id).pending_ping = true;
+        }
+    }
+
+    /// Queues the data of the oldest in-flight packet that holds any, on one path or on all.
+    ///
+    /// The data is removed from the old packet so we don't end up retransmitting it *again* even
+    /// if the copy we're sending now gets acknowledged.
+    fn requeue_oldest(&mut self, path_id: Option<PathId>, streams: &mut StreamsState) -> bool {
+        for (_, space) in self
+            .number_spaces
+            .iter_mut()
+            .filter(|(id, _)| path_id.is_none_or(|path_id| path_id == **id))
+        {
+            for packet in space.sent_packets.values_mut() {
+                // Stream data goes again only when its own path asks: another path's is most
+                // likely on its way.
+                let has_frames = path_id.is_some() && !packet.stream_frames.is_empty();
+                if !has_frames && packet.retransmits.is_empty(streams) {
+                    continue;
+                }
+                self.pending |= mem::take(&mut packet.retransmits);
+                if has_frames {
+                    for frame in mem::take(&mut packet.stream_frames) {
+                        streams.retransmit(frame);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Queues the data in flight on a path to be sent on another one.
+    ///
+    /// Takes at most the oldest `per_stream` bytes of each stream. The packets stay in flight
+    /// without the data, so an acknowledgement still tells that the path works.
+    pub(super) fn requeue_path(
+        &mut self,
+        path_id: PathId,
+        per_stream: u64,
+        streams: &mut StreamsState,
+    ) {
+        let mut taken: FxHashMap<StreamId, u64> = FxHashMap::default();
+        let Some(space) = self.number_spaces.get_mut(&path_id) else {
+            return;
+        };
+        for packet in space.sent_packets.values_mut() {
+            self.pending |= mem::take(&mut packet.retransmits);
+            for frame in mem::take(&mut packet.stream_frames) {
+                let taken = taken.entry(frame.id).or_default();
+                if *taken >= per_stream {
+                    packet.stream_frames.push(frame);
+                    continue;
+                }
+                *taken += frame.offsets.end - frame.offsets.start;
+                streams.retransmit(frame);
+            }
         }
     }
 
@@ -280,6 +335,9 @@ pub(super) struct PacketNumberSpace {
     pub(super) pending_acks: PendingAcks,
     /// An IMMEDIATE_ACK (draft-ietf-quic-ack-frequency) frame needs to be sent on this path.
     pub(super) pending_immediate_ack: bool,
+    /// The peer sent data on this path although it marked it as a backup, so its other path is
+    /// silent: acknowledge on this one.
+    pub(super) ack_here: bool,
     /// Responses to path challenges that need to be sent, on and off-path.
     ///
     /// Responses are only tied to the 4-tuple they were received on, not to a specific path
@@ -293,6 +351,9 @@ pub(super) struct PacketNumberSpace {
     // Loss Detection
     /// The time the most recently sent retransmittable packet was sent.
     pub(super) time_of_last_ack_eliciting_packet: Option<Instant>,
+    /// When the first packet was sent that waits for an answer: since the last acknowledgement,
+    /// or since the last probe timeout. `None` when nothing does.
+    pub(super) unanswered_since: Option<Instant>,
     /// Earliest time when we might declare a packet lost.
     ///
     /// The time at which the earliest sent packet in this space will be considered lost
@@ -327,9 +388,11 @@ impl PacketNumberSpace {
             pending_ping: false,
             pending_acks: PendingAcks::new(),
             pending_immediate_ack: false,
+            ack_here: false,
             pending_path_responses: PathResponses::default(),
             dedup: Default::default(),
             time_of_last_ack_eliciting_packet: None,
+            unanswered_since: None,
             loss_time: None,
             loss_probes: 0,
             pn_filter,
@@ -357,9 +420,11 @@ impl PacketNumberSpace {
             pending_ping: false,
             pending_acks: PendingAcks::new(),
             pending_immediate_ack: false,
+            ack_here: false,
             pending_path_responses: PathResponses::default(),
             dedup: Default::default(),
             time_of_last_ack_eliciting_packet: None,
+            unanswered_since: None,
             loss_time: None,
             loss_probes: 0,
             pn_filter,
@@ -489,6 +554,16 @@ impl PacketNumberSpace {
             .insert(number, packet)
             .expect("packet numbers are assigned in increasing order");
         forgotten
+    }
+
+    /// Sets [`Self::unanswered_since`] after an acknowledgement.
+    pub(super) fn update_unanswered_since(&mut self) {
+        let next = self.largest_acked_packet_pn.map_or(0, |pn| pn + 1);
+        self.unanswered_since = self
+            .sent_packets
+            .iter_range(next..u64::MAX)
+            .find(|(_, packet)| packet.ack_eliciting)
+            .map(|(_, packet)| packet.time_sent);
     }
 
     /// Whether any congestion-controlled packets in this space are not yet acknowledged or lost

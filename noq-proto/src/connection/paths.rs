@@ -256,6 +256,12 @@ pub(super) struct PathData {
     ///
     /// [`LossDetection`]: super::timer::PathTimer::LossDetection
     pub(super) pto_count: u32,
+    /// Whether the peer sent data over a backup path since this path last received
+    /// anything: it no longer trusts this one. See
+    /// [`Connection::spare_for_silent_paths`](super::Connection::spare_for_silent_paths).
+    pub(super) peer_left: bool,
+    /// Whether anything arrived on this path since its last probe timeout.
+    pub(super) heard: bool,
 
     //
     // Per-path idle & keep alive
@@ -355,6 +361,8 @@ impl PathData {
             status: Default::default(),
             first_packet: None,
             pto_count: 0,
+            peer_left: false,
+            heard: false,
             idle_timeout: config.default_path_max_idle_timeout,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
@@ -403,6 +411,8 @@ impl PathData {
             status: prev.status.clone(),
             first_packet: None,
             pto_count: 0,
+            peer_left: false,
+            heard: false,
             idle_timeout: prev.idle_timeout,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,
@@ -665,6 +675,12 @@ impl PathData {
 
     pub(crate) fn local_status(&self) -> PathStatus {
         self.status.local_status
+    }
+
+    /// How many probe timeouts in a row went unanswered on this path, at least one when
+    /// the peer moved its data off it.
+    pub(super) fn silence(&self) -> u32 {
+        self.pto_count.max(self.peer_left.into())
     }
 
     /// Tag uniquely identifying a path in a connection.
