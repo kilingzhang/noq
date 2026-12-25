@@ -13,8 +13,8 @@ use tracing::trace;
 
 use super::{PathId, packet_map::PacketMap, paths::PathResponses, paths::PathRetransmits};
 use crate::{
-    Dir, Duration, FourTuple, FxHashMap, FxHashSet, Instant, StreamId, TransportError,
-    TransportErrorCode, VarInt,
+    Dir, Duration, FourTuple, FxHashMap, FxHashSet, Instant, StreamAffinity, StreamId,
+    TransportError, TransportErrorCode, VarInt,
     cid_queue::CidQueue,
     connection::StreamsState,
     frame::{self, AddAddress, RemoveAddress},
@@ -166,30 +166,48 @@ impl PacketSpace {
 
     /// Queues the data in flight on a path to be sent on another one.
     ///
-    /// Takes at most the oldest `per_stream` bytes of each stream. The packets stay in flight
-    /// without the data, so an acknowledgement still tells that the path works.
+    /// `patience` says how long the data of a stream with this affinity is waited for before it
+    /// goes again, None if it belongs on this path. Of each stream only the oldest `per_stream`
+    /// bytes are taken. The packets stay in flight, and an acknowledgement of one still counts for
+    /// its stream data: what arrives on this path after all need not go again. Returns when the
+    /// next data has waited long enough.
     pub(super) fn requeue_path(
         &mut self,
         path_id: PathId,
+        now: Instant,
         per_stream: u64,
         streams: &mut StreamsState,
-    ) {
+        patience: impl Fn(StreamAffinity) -> Option<Duration>,
+    ) -> Option<Instant> {
         let mut taken: FxHashMap<StreamId, u64> = FxHashMap::default();
-        let Some(space) = self.number_spaces.get_mut(&path_id) else {
-            return;
-        };
+        let mut next: Option<Instant> = None;
+        let space = self.number_spaces.get_mut(&path_id)?;
         for packet in space.sent_packets.values_mut() {
-            self.pending |= mem::take(&mut packet.retransmits);
+            let time_sent = packet.time_sent;
+            let mut waited = |affinity| {
+                let Some(until) = patience(affinity).map(|patience| time_sent + patience) else {
+                    return false;
+                };
+                if until > now {
+                    next = Some(next.map_or(until, |next| next.min(until)));
+                }
+                until <= now
+            };
+            if !packet.retransmits.is_empty(streams) && waited(StreamAffinity::Any) {
+                self.pending |= mem::take(&mut packet.retransmits);
+            }
             for frame in mem::take(&mut packet.stream_frames) {
                 let taken = taken.entry(frame.id).or_default();
-                if *taken >= per_stream {
+                if *taken >= per_stream || !waited(streams.affinity(frame.id)) {
                     packet.stream_frames.push(frame);
                     continue;
                 }
                 *taken += frame.offsets.end - frame.offsets.start;
-                streams.retransmit(frame);
+                streams.retransmit(frame.clone());
+                packet.copied_frames.get_or_insert_default().push(frame);
             }
         }
+        next
     }
 
     /// Whether there is anything to send in this space
@@ -598,6 +616,8 @@ pub(super) struct SentPacket {
     pub(super) size: u16,
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
+    /// Kong patch: the packet carries the end of a message for the first time.
+    pub(super) ends_message: bool,
     /// The largest packet number acknowledged by this packet
     pub(super) largest_acked: FxHashMap<PathId, u64>,
     /// Data which needs to be retransmitted in case the packet is lost.
@@ -610,6 +630,11 @@ pub(super) struct SentPacket {
     ///
     /// The actual application data is stored with the stream state.
     pub(super) stream_frames: frame::StreamMetaVec,
+    /// Kong patch: stream frames of this packet whose data goes again on another path.
+    ///
+    /// An acknowledgement of the packet counts for them, too. When it is lost, the other path
+    /// takes care of them.
+    pub(super) copied_frames: Option<Box<frame::StreamMetaVec>>,
 }
 
 /// Represents one or more packets that are deemed lost.

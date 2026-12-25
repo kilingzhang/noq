@@ -4,12 +4,16 @@ use core::{convert::TryFrom, mem};
 use tracing::{debug, trace};
 
 use super::{
-    PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf,
+    PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamAffinity,
+    StreamEvent, StreamHalf,
 };
 use crate::{
     Dir, FxHashMap, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
-    connection::{PacketBuilder, paths::PathIdKey, stats::FrameStats},
+    connection::{
+        PacketBuilder,
+        paths::{PathIdKey, SayAgain},
+        stats::FrameStats,
+    },
     frame::{self, FrameStruct},
     hash_map,
     transport_parameters::TransportParameters,
@@ -99,6 +103,8 @@ pub struct StreamsState {
     pub(super) send_streams: usize,
     /// Streams with outgoing data queued, sorted by priority
     pub(super) pending: PendingStreamsQueue,
+    /// Kong patch: whether a stream was bound to another path since the connection last asked.
+    pub(in crate::connection) bound_elsewhere: bool,
 
     events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
@@ -175,6 +181,7 @@ impl StreamsState {
             next_reported_remote: [0, 0],
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
+            bound_elsewhere: false,
             events: VecDeque::new(),
             connection_blocked: Vec::new(),
             max_data: 0,
@@ -576,12 +583,18 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = builder.frame_space_remaining() - 1 - VarInt::size(id.into());
+            let unsent = stream.pending.unsent();
             let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
                 stream.fin_pending = false;
             }
+            // Kong patch: what says the end of a message for the first time may be said again.
+            let first_time = offsets.end > unsent || fin && !stream.fin_sent;
+            stream.fin_sent |= fin;
+            let ends_message =
+                first_time && stream.pending.offset() - offsets.start <= SayAgain::TAIL;
 
             if stream.is_pending() {
                 // If the stream still has pending data, reinsert it, possibly with an updated
@@ -596,6 +609,9 @@ impl StreamsState {
             let meta = frame::StreamMeta { id, offsets, fin };
             builder.write_frame(meta.encoder(encode_length), stats);
             stream.pending.get_into(range, builder.buf);
+            if ends_message {
+                builder.ends_message();
+            }
         }
     }
 
@@ -630,19 +646,37 @@ impl StreamsState {
             return;
         }
         let id = frame.id;
-        self.unacked_data -= frame.offsets.end - frame.offsets.start;
         let was_pending = stream.is_pending();
-        if !stream.ack(frame) {
+        let (finished, new) = stream.ack(frame);
+        self.unacked_data -= new;
+        if !finished {
             // The stream is unfinished or may still need retransmits
             return;
         }
 
+        entry.remove_entry();
         if was_pending {
             self.pending.remove(id);
         }
-        entry.remove_entry();
         self.stream_freed(id, StreamHalf::Send);
         self.events.push_back(StreamEvent::Finished { id });
+    }
+
+    /// Kong patch: which paths may carry the data of a stream.
+    pub(crate) fn affinity(&self, id: StreamId) -> StreamAffinity {
+        let stream = self.send.get(&id).and_then(|s| s.as_ref());
+        stream.map_or(StreamAffinity::Any, |stream| stream.affinity)
+    }
+
+    /// Kong patch: whether `frame` still is among the last its stream has to say.
+    pub(crate) fn ends_message(&self, frame: &frame::StreamMeta) -> bool {
+        self.send
+            .get(&frame.id)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|stream| {
+                !stream.is_reset()
+                    && stream.pending.offset() - frame.offsets.start <= SayAgain::TAIL
+            })
     }
 
     pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) {

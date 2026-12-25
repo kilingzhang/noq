@@ -263,6 +263,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         &self.sent_frames
     }
 
+    /// Kong patch: notes that the packet carries the end of a message for the first time.
+    pub(super) fn ends_message(&mut self) {
+        self.sent_frames.ends_message = true;
+    }
+
     pub(super) fn finish_and_track(
         mut self,
         now: Instant,
@@ -301,9 +306,11 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             time_sent: now,
             size,
             ack_eliciting,
+            ends_message: sent.ends_message,
             retransmits: sent.retransmits,
             path_retransmits: sent.path_retransmits,
             stream_frames: sent.stream_frames,
+            copied_frames: None,
         };
 
         conn.paths.get_mut(&path_id).unwrap().data.sent(
@@ -311,6 +318,9 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             packet,
             conn.spaces[space_id].for_path(path_id),
         );
+        if sent.ends_message {
+            conn.say_again_later(now, path_id, packet_number);
+        }
         conn.reset_keep_alive(path_id, now);
         if size != 0 {
             if ack_eliciting {

@@ -168,6 +168,30 @@ fn holes_in_long_run() {
 
 /// Every other packet is removed, leaving only isolated packets.
 #[test]
+fn iterates_mutably_from_any_packet() {
+    let mut map = PacketMap::new();
+    for pn in (0..60).filter(|pn| pn % 7 != 3) {
+        map.insert(pn, pn).unwrap();
+    }
+    for pn in [0, 8, 9, 20, 41] {
+        map.remove(pn);
+    }
+    for start in 0..62 {
+        let want: Vec<_> = map.iter_range(start..u64::MAX).map(|(pn, _)| pn).collect();
+        let got: Vec<_> = map.iter_from_mut(start).map(|(pn, _)| pn).collect();
+        assert_eq!(got, want, "from {start}");
+    }
+    for (_, value) in map.iter_from_mut(30) {
+        *value += 1000;
+    }
+    assert!(
+        entries(&map)
+            .iter()
+            .all(|(pn, value)| *value == if *pn < 30 { *pn } else { pn + 1000 })
+    );
+}
+
+#[test]
 fn isolated_packets_need_no_allocation() {
     let mut map = PacketMap::new();
     for pn in 0..1001u64 {

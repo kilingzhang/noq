@@ -21,6 +21,8 @@ pub(super) struct Send {
     ///
     /// Even if we don't have any new data.
     pub(super) fin_pending: bool,
+    /// Kong patch: whether a frame containing a FIN bit was ever transmitted.
+    pub(super) fin_sent: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
@@ -37,6 +39,7 @@ impl Send {
             incremental,
             affinity: StreamAffinity::Any,
             fin_pending: false,
+            fin_sent: false,
             connection_blocked: false,
             stop_reason: None,
         })
@@ -119,9 +122,11 @@ impl Send {
     }
 
     /// Returns whether the stream has been finished and all data has been acknowledged by the peer
-    pub(super) fn ack(&mut self, frame: frame::StreamMeta) -> bool {
-        self.pending.ack(frame.offsets);
-        match self.state {
+    ///
+    /// Kong patch: and how many bytes were acknowledged for the first time.
+    pub(super) fn ack(&mut self, frame: frame::StreamMeta) -> (bool, u64) {
+        let new = self.pending.ack(frame.offsets);
+        let finished = match self.state {
             SendState::DataSent {
                 ref mut finish_acked,
             } => {
@@ -129,7 +134,8 @@ impl Send {
                 *finish_acked && self.pending.is_fully_acked()
             }
             _ => false,
-        }
+        };
+        (finished, new)
     }
 
     /// Handle increase to stream-level flow control limit

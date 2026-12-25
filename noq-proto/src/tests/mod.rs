@@ -54,6 +54,7 @@ use util::{
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod encode_decode;
+mod kong_rates;
 mod multipath;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod proptests;

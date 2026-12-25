@@ -12,15 +12,15 @@ use crate::connection::timer::{PathTimer, Timer};
 use crate::{
     ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
     LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
-    ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
+    ServerConfig, Side, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
     ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamAffinity, StreamEvent,
-    TransportErrorCode, n0_nat_traversal,
+    StreamId, TransportErrorCode, n0_nat_traversal,
 };
 
 use super::util::{
-    ConnPair, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
+    ConnPair, ManyToManyRouting, Pair, Routing, SimpleFirewallRouting, client_config, min_opt,
     server_config, subscribe,
 };
 
@@ -2801,67 +2801,185 @@ fn failed_paths_do_not_use_up_path_ids() -> TestResult {
     Ok(())
 }
 
-/// Two roads of 20 ms each way: the first path is available, the second one a backup.
-struct TwoRoads {
+/// Roads side by side: the first path is available, the others are backups.
+struct Roads {
     pair: ConnPair,
-    client: [(SocketAddr, usize); 2],
-    server: [(SocketAddr, usize); 2],
-    backup: PathId,
+    client: Vec<(SocketAddr, usize)>,
+    server: Vec<(SocketAddr, usize)>,
+    paths: Vec<PathId>,
 }
 
-impl TwoRoads {
-    fn connect() -> TestResult<Self> {
-        let client = [(Pair::CLIENT_ADDR, 0), ("[::1:2]:1".parse()?, 1)];
-        let server = [(Pair::SERVER_ADDR, 0), ("[::2:2]:1".parse()?, 1)];
+impl Roads {
+    /// How long each road takes one way unless said otherwise.
+    const ONE_WAY: Duration = Duration::from_millis(20);
+
+    fn connect(count: usize) -> TestResult<Self> {
+        Self::connect_over(&vec![Self::ONE_WAY; count])
+    }
+
+    /// Roads that take so long one way.
+    fn connect_over(one_way: &[Duration]) -> TestResult<Self> {
+        let count = one_way.len();
+        let address = |side: usize, road: usize| -> TestResult<SocketAddr> {
+            Ok(format!("[::{side}:{}]:1", road + 1).parse()?)
+        };
+        let (mut client, mut server) = (Vec::new(), Vec::new());
+        for road in 0..count {
+            client.push((address(1, road)?, road));
+            server.push((address(2, road)?, road));
+        }
+        client[0].0 = Pair::CLIENT_ADDR;
+        server[0].0 = Pair::SERVER_ADDR;
         let mut pair = ConnPair::builder()
             .enable_multipath()
             .disable_mtud_discovery()
-            .with_routes(ManyToManyRouting::from_routes(client, server))
+            .with_routes(Self::routes(client.clone(), server.clone()))
             .connect();
-        pair.routes.set_latency(Duration::from_millis(20));
-        let network_path = FourTuple {
-            remote: server[1].0,
-            local_ip: Some(client[1].0.ip()),
-        };
-        let backup = pair.open_path(Client, network_path, PathStatus::Backup)?;
-        pair.drive();
-        pair.set_path_status(Server, backup, PathStatus::Backup)?;
-        pair.drive();
-        for side in [Client, Server] {
-            assert_eq!(
-                pair.remote_path_status(side, backup),
-                Some(PathStatus::Backup)
-            );
+        let mut paths = vec![PathId::ZERO];
+        for road in 1..count {
+            let network_path = FourTuple {
+                remote: server[road].0,
+                local_ip: Some(client[road].0.ip()),
+            };
+            pair.routes.set_latency(one_way[road]);
+            paths.push(pair.open_path(Client, network_path, PathStatus::Backup)?);
+            pair.drive();
         }
-        for _ in 0..5 {
-            for side in [Client, Server] {
-                pair.ping_path(side, PathId::ZERO)?;
-                pair.ping_path(side, backup)?;
-                pair.drive();
-            }
-        }
-        Ok(Self {
+        let mut roads = Self {
             pair,
             client,
             server,
-            backup,
-        })
+            paths,
+        };
+        roads.choose(Client, 0)?;
+        roads.choose(Server, 0)?;
+        for _ in 0..5 {
+            for (road, one_way) in one_way.iter().enumerate() {
+                roads.measure(road, *one_way)?;
+            }
+        }
+        roads.pair.routes.set_latency(one_way[0]);
+        Ok(roads)
     }
 
-    /// Nothing arrives over the first road any more, in either direction.
-    fn silence_first(&mut self) {
-        self.pair.routes = ManyToManyRouting::from_routes(
-            [(self.client[0].0, 1), self.client[1]],
-            [(self.server[0].0, 1), self.server[1]],
-        )
-        .into();
-        self.pair.routes.set_latency(Duration::from_millis(20));
+    /// Lets both sides find out that a road takes so long one way now.
+    fn measure(&mut self, road: usize, one_way: Duration) -> TestResult {
+        self.pair.routes.set_latency(one_way);
+        for side in [Client, Server] {
+            self.pair.ping_path(side, self.paths[road])?;
+            self.pair.drive();
+        }
+        Ok(())
     }
 
-    fn restore_first(&mut self) {
-        self.pair.routes = ManyToManyRouting::from_routes(self.client, self.server).into();
-        self.pair.routes.set_latency(Duration::from_millis(20));
+    /// Makes one road the available one for what a side sends.
+    fn choose(&mut self, side: Side, chosen: usize) -> TestResult {
+        for (road, path) in self.paths.iter().enumerate() {
+            let status = match road == chosen {
+                true => PathStatus::Available,
+                false => PathStatus::Backup,
+            };
+            self.pair.set_path_status(side, *path, status)?;
+        }
+        self.pair.drive();
+        for (road, path) in self.paths.iter().enumerate().skip(1) {
+            assert_eq!(
+                self.pair.remote_path_status(!side, *path) == Some(PathStatus::Backup),
+                road != chosen
+            );
+        }
+        Ok(())
     }
+
+    /// What the given sides send on these roads arrives no more; everything else does.
+    fn silence(&mut self, dead: &[(Side, usize)]) {
+        let routes = |addresses: &[(SocketAddr, usize)], from: Side| {
+            let mut routes = addresses.to_vec();
+            for (_, road) in dead.iter().filter(|(side, _)| *side == from) {
+                // It arrives from an address that nobody sends from.
+                routes[*road].1 = (road + 1) % addresses.len();
+            }
+            routes
+        };
+        // A route is looked up at the address it leads to.
+        self.pair.routes = Self::routes(routes(&self.client, Server), routes(&self.server, Client));
+    }
+
+    fn routes(client: Vec<(SocketAddr, usize)>, server: Vec<(SocketAddr, usize)>) -> Routing {
+        let mut routes = Routing::from(ManyToManyRouting::from_routes(client, server));
+        routes.set_latency(Self::ONE_WAY);
+        routes
+    }
+
+    /// The first road falls silent under a message, which goes over the second one. That one takes
+    /// `one_way` for it. Then the first road is back.
+    fn message_over_the_backup(&mut self, one_way: Duration) -> TestResult<StreamId> {
+        self.silence(&[(Client, 0), (Server, 0)]);
+        let backup = self.paths[1];
+        let pair = &mut self.pair;
+        pair.routes.set_latency(one_way);
+        let stream = send_message(pair, MESSAGE)?;
+        while stream_frames(pair, backup) == 0 {
+            pair.advance_time();
+            pair.drive_server();
+            pair.drive_client();
+        }
+        self.silence(&[]);
+        self.pair.ping_path(Client, PathId::ZERO)?;
+        Ok(stream)
+    }
+}
+
+/// The length of a message of a few packets.
+const MESSAGE: usize = 5000;
+
+/// Starts sending a message from the client.
+fn send_message(pair: &mut ConnPair, length: usize) -> TestResult<StreamId> {
+    send_message_over(pair, length, StreamAffinity::Any)
+}
+
+/// Starts sending a message from the client over the paths its stream may take.
+fn send_message_over(
+    pair: &mut ConnPair,
+    length: usize,
+    affinity: StreamAffinity,
+) -> TestResult<StreamId> {
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream).set_affinity(affinity)?;
+    let sent = pair.send_stream(Client, stream).write(&vec![7; length])?;
+    assert_eq!(sent, length);
+    pair.send_stream(Client, stream).finish()?;
+    pair.drive_client();
+    Ok(stream)
+}
+
+/// Returns how long it takes from now until the server has the whole message.
+fn message_arrives(pair: &mut ConnPair, stream: StreamId, length: usize) -> TestResult<Duration> {
+    let start = pair.time;
+    let mut left = length;
+    loop {
+        pair.drive_client();
+        pair.drive_server();
+        if let Ok(mut chunks) = pair.recv_stream(Server, stream).read(true) {
+            while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                left -= chunk.bytes.len();
+            }
+            let _ = chunks.finalize();
+        }
+        if left == 0 {
+            return Ok(pair.time - start);
+        }
+        assert!(
+            pair.time - start < Duration::from_secs(5),
+            "{left} bytes missing"
+        );
+        pair.advance_time();
+    }
+}
+
+/// How many pieces of streams the client sent on a path.
+fn stream_frames(pair: &mut ConnPair, path: PathId) -> u64 {
+    pair.path_stats(Client, path).unwrap().frame_tx.stream
 }
 
 /// Sends a request on a new stream and answers it, and returns how long that took.
@@ -2903,12 +3021,12 @@ fn request(pair: &mut ConnPair) -> TestResult<Duration> {
 #[test]
 fn data_passes_a_silent_path() -> TestResult {
     let _guard = subscribe();
-    let mut roads = TwoRoads::connect()?;
-    let backup = roads.backup;
+    let mut roads = Roads::connect(2)?;
+    let backup = roads.paths[1];
     let steady = request(&mut roads.pair)?;
     assert!(steady < Duration::from_millis(50), "{steady:?}");
 
-    roads.silence_first();
+    roads.silence(&[(Client, 0), (Server, 0)]);
     let first = request(&mut roads.pair)?;
     assert!(first < Duration::from_millis(250), "{first:?}");
     let next = request(&mut roads.pair)?;
@@ -2918,7 +3036,7 @@ fn data_passes_a_silent_path() -> TestResult {
         PathStatus::Backup
     );
 
-    roads.restore_first();
+    roads.silence(&[]);
     let pair = &mut roads.pair;
     pair.ping_path(Client, PathId::ZERO)?;
     pair.ping_path(Server, PathId::ZERO)?;
@@ -2937,8 +3055,8 @@ fn data_passes_a_silent_path() -> TestResult {
 #[test]
 fn steady_sending_notices_a_silent_path() -> TestResult {
     let _guard = subscribe();
-    let mut roads = TwoRoads::connect()?;
-    roads.silence_first();
+    let mut roads = Roads::connect(2)?;
+    roads.silence(&[(Client, 0), (Server, 0)]);
     let pair = &mut roads.pair;
     let start = pair.time;
     let stream = pair.streams(Client).open(Dir::Uni).unwrap();
@@ -2960,6 +3078,245 @@ fn steady_sending_notices_a_silent_path() -> TestResult {
     panic!("nothing arrived in {:?}", pair.time - start);
 }
 
+/// The two sides send on different roads, and the server's dies in that direction. Its data takes
+/// a third road, on which the client's answers get lost: they come over the client's own road as
+/// well, and that is where the client's data stays, since nothing happened to it.
+#[test]
+fn a_road_dead_in_one_direction_moves_one_side() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = Roads::connect(3)?;
+    roads.choose(Client, 2)?;
+    roads.choose(Server, 1)?;
+    roads.silence(&[(Server, 1), (Client, 0)]);
+    let (third, own) = (roads.paths[0], roads.paths[2]);
+    let pair = &mut roads.pair;
+    while pair.poll(Server).is_some() {}
+
+    let start = pair.time;
+    let stream = pair.streams(Server).open(Dir::Uni).unwrap();
+    pair.send_stream(Server, stream).write(b"news")?;
+    pair.send_stream(Server, stream).finish()?;
+    while !matches!(pair.poll(Server), Some(Event::Stream(StreamEvent::Finished { id })) if id == stream)
+    {
+        pair.drive_server();
+        pair.drive_client();
+        pair.advance_time();
+        assert!(
+            pair.time - start < Duration::from_millis(250),
+            "the server does not know that its data arrived"
+        );
+    }
+    let sent =
+        |pair: &mut ConnPair, side, path| pair.path_stats(side, path).unwrap().frame_tx.stream;
+    assert_eq!((sent(pair, Server, third), sent(pair, Server, own)), (1, 0));
+
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    let before = sent(pair, Client, own);
+    pair.send_stream(Client, stream).write(b"own news")?;
+    pair.drive_client();
+    let after = sent(pair, Client, own);
+    assert_eq!(after, before + 1, "the client left its own road");
+    Ok(())
+}
+
+/// Of two backup roads the data takes the steady one, not the one that is quicker most of the time
+/// and late now and then.
+#[test]
+fn data_passes_over_the_steady_road() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = Roads::connect(3)?;
+    let (moody, steady) = (roads.paths[1], roads.paths[2]);
+    let pair = &mut roads.pair;
+    for round in 0..40 {
+        let late = round % 10 == 0;
+        for (path, one_way) in [(moody, if late { 200 } else { 10 }), (steady, 50)] {
+            pair.routes.set_latency(Duration::from_millis(one_way));
+            pair.ping_path(Client, path)?;
+            pair.drive();
+        }
+    }
+    let rtt = |pair: &mut ConnPair, path| pair.path_stats(Client, path).unwrap().rtt;
+    assert!(rtt(pair, moody) < rtt(pair, steady));
+
+    roads.silence(&[(Client, 0), (Server, 0)]);
+    let pair = &mut roads.pair;
+    request(pair)?;
+    let sent = |pair: &mut ConnPair, path| pair.path_stats(Client, path).unwrap().frame_tx.stream;
+    assert_eq!((sent(pair, moody), sent(pair, steady)), (0, 1));
+    Ok(())
+}
+
+/// What went over a crowded backup road while the usual one was silent does not wait there once the
+/// usual one answers again.
+#[test]
+fn data_returns_from_a_crowded_backup() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = Roads::connect(2)?;
+    let crowded = Duration::from_millis(1500);
+    for _ in 0..3 {
+        roads.measure(1, crowded)?;
+    }
+    let message = roads.message_over_the_backup(crowded)?;
+    let took = message_arrives(&mut roads.pair, message, MESSAGE)?;
+    assert!(took < Duration::from_millis(200), "{took:?}");
+    Ok(())
+}
+
+/// A backup road that is only longer keeps what went over it: nothing goes twice.
+#[test]
+fn data_stays_on_a_longer_backup() -> TestResult {
+    let _guard = subscribe();
+    let longer = Duration::from_millis(300);
+    let mut roads = Roads::connect_over(&[Roads::ONE_WAY, longer])?;
+    // The usual road is known to answer soon, so a copy on it would be there long before.
+    for _ in 0..30 {
+        roads.measure(0, Roads::ONE_WAY)?;
+    }
+    let message = roads.message_over_the_backup(longer)?;
+    let pair = &mut roads.pair;
+    let before = stream_frames(pair, PathId::ZERO);
+    let took = message_arrives(pair, message, MESSAGE)?;
+    assert!(took <= longer, "{took:?}");
+    pair.drive();
+    assert_eq!(stream_frames(pair, PathId::ZERO), before);
+    Ok(())
+}
+
+/// When the application leaves a crowded road, what waits there goes along. As long as that road is
+/// one of two for data, it keeps what it has.
+#[test]
+fn data_leaves_a_crowded_road_with_the_link() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = Roads::connect(2)?;
+    let crowded = Duration::from_millis(1500);
+    for _ in 0..3 {
+        roads.measure(0, crowded)?;
+    }
+    let message = send_message(&mut roads.pair, MESSAGE)?;
+    let (left, chosen) = (roads.paths[0], roads.paths[1]);
+    let pair = &mut roads.pair;
+    let sent = stream_frames(pair, left);
+    pair.routes.set_latency(Roads::ONE_WAY);
+    pair.time += Duration::from_millis(300);
+    pair.set_path_status(Client, chosen, PathStatus::Available)?;
+    pair.drive_client();
+    assert_eq!(stream_frames(pair, left), sent);
+    assert_eq!(stream_frames(pair, chosen), 0);
+    pair.set_path_status(Client, left, PathStatus::Backup)?;
+    let took = message_arrives(pair, message, MESSAGE)?;
+    assert!(took < Duration::from_millis(50), "{took:?}");
+    Ok(())
+}
+
+/// When the link moves from a good road to a longer one, the answers to what is under way take the
+/// longer road back: nothing goes twice until they had the time for that.
+#[test]
+fn data_stays_on_the_good_road_the_link_left() -> TestResult {
+    let _guard = subscribe();
+    let longer = Duration::from_millis(100);
+    let mut roads = Roads::connect_over(&[Roads::ONE_WAY, longer])?;
+    let message = send_message(&mut roads.pair, MESSAGE)?;
+    let (left, chosen) = (roads.paths[0], roads.paths[1]);
+    let pair = &mut roads.pair;
+    pair.routes.set_latency(longer);
+    for side in [Client, Server] {
+        pair.set_path_status(side, chosen, PathStatus::Available)?;
+        pair.set_path_status(side, left, PathStatus::Backup)?;
+    }
+    let took = message_arrives(pair, message, MESSAGE)?;
+    assert_eq!(took, Roads::ONE_WAY);
+    pair.drive();
+    assert_eq!(stream_frames(pair, chosen), 0);
+    Ok(())
+}
+
+/// What a crowded road delivers after all goes no more over the one the link moved to, whose window
+/// takes several round trips for as much.
+#[test]
+fn what_the_road_the_link_left_delivers_goes_once() -> TestResult {
+    let _guard = subscribe();
+    let length = 60_000;
+    let mut roads = Roads::connect(2)?;
+    let (left, chosen) = (roads.paths[0], roads.paths[1]);
+    let pair = &mut roads.pair;
+    // The window of the first road opens far enough for the message.
+    for _ in 0..3 {
+        let first = send_message(pair, length)?;
+        message_arrives(pair, first, length)?;
+        pair.drive();
+    }
+    while pair.poll(Client).is_some() {}
+
+    pair.routes.set_latency(Duration::from_millis(300));
+    let start = pair.time;
+    let message = send_message(pair, length)?;
+    while pair.time < start + Roads::ONE_WAY {
+        pair.advance_time();
+        pair.drive_client();
+    }
+    assert_eq!(stream_frames(pair, chosen), 0);
+    for side in [Client, Server] {
+        pair.set_path_status(side, chosen, PathStatus::Available)?;
+        pair.set_path_status(side, left, PathStatus::Backup)?;
+    }
+    message_arrives(pair, message, length)?;
+    pair.drive();
+    let again = stream_frames(pair, chosen);
+    assert!((1..20).contains(&again), "{again} pieces went again");
+    let finished = core::iter::from_fn(|| pair.poll(Client))
+        .filter(|event| matches!(event, Event::Stream(StreamEvent::Finished { .. })))
+        .count();
+    assert_eq!(finished, 1);
+    Ok(())
+}
+
+/// What is bound to a road stays there, however late that is and whatever road the link moves to.
+#[test]
+fn bound_data_stays_on_its_road() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = Roads::connect(3)?;
+    let (left, own, chosen) = (roads.paths[0], roads.paths[1], roads.paths[2]);
+    let pair = &mut roads.pair;
+    let late = Duration::from_millis(500);
+    pair.routes.set_latency(late);
+    let message = send_message_over(pair, MESSAGE, StreamAffinity::Sticky(own))?;
+    let pieces = stream_frames(pair, own);
+    for side in [Client, Server] {
+        pair.set_path_status(side, chosen, PathStatus::Available)?;
+        pair.set_path_status(side, left, PathStatus::Backup)?;
+    }
+    let took = message_arrives(pair, message, MESSAGE)?;
+    assert_eq!(took, late);
+    pair.drive();
+    assert_eq!(stream_frames(pair, own), pieces);
+    assert_eq!(
+        (stream_frames(pair, left), stream_frames(pair, chosen)),
+        (0, 0)
+    );
+    Ok(())
+}
+
+/// When the application binds a stream to another road, what waits on the crowded one goes along.
+#[test]
+fn data_follows_its_stream_to_another_road() -> TestResult {
+    let _guard = subscribe();
+    let mut roads = Roads::connect(3)?;
+    let (link, crowded, chosen) = (roads.paths[0], roads.paths[1], roads.paths[2]);
+    let pair = &mut roads.pair;
+    pair.routes.set_latency(Duration::from_millis(1500));
+    let message = send_message_over(pair, MESSAGE, StreamAffinity::Sticky(crowded))?;
+    pair.routes.set_latency(Roads::ONE_WAY);
+    pair.time += Duration::from_millis(300);
+    pair.drive_client();
+    assert_eq!(stream_frames(pair, chosen), 0);
+    pair.send_stream(Client, message)
+        .set_affinity(StreamAffinity::Sticky(chosen))?;
+    let took = message_arrives(pair, message, MESSAGE)?;
+    assert!(took < Duration::from_millis(50), "{took:?}");
+    assert_eq!(stream_frames(pair, link), 0);
+    Ok(())
+}
+
 /// On the only path, the probe for a lost last packet carries its data: it arrives without waiting
 /// for an acknowledgement to tell what was lost.
 #[test]
@@ -2971,13 +3328,27 @@ fn probe_carries_the_lost_data() -> TestResult {
     pair.send_stream(Client, stream).write(b"lost once")?;
     pair.drive_client();
     pair.server.inbound.clear();
-    let before = pair.path_stats(Server, PathId::ZERO).unwrap().udp_tx.datagrams;
-    pair.drive_until_timer(Client, Timer::PerPath(PathId::ZERO, PathTimer::LossDetection));
+    let before = pair
+        .path_stats(Server, PathId::ZERO)
+        .unwrap()
+        .udp_tx
+        .datagrams;
+    pair.drive_until_timer(
+        Client,
+        Timer::PerPath(PathId::ZERO, PathTimer::LossDetection),
+    );
     pair.drive_client();
     pair.advance_time();
     pair.drive_server();
     assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
-    let after = pair.path_stats(Server, PathId::ZERO).unwrap().udp_tx.datagrams;
-    assert!(after <= before + 1, "the server answered before the data came");
+    let after = pair
+        .path_stats(Server, PathId::ZERO)
+        .unwrap()
+        .udp_tx
+        .datagrams;
+    assert!(
+        after <= before + 1,
+        "the server answered before the data came"
+    );
     Ok(())
 }

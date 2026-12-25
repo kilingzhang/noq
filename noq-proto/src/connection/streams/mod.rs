@@ -455,6 +455,7 @@ impl<'a> SendStream<'a> {
             }
         }
         stream.affinity = new_affinity;
+        self.state.bound_elsewhere = true;
         Ok(())
     }
 

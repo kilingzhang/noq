@@ -57,6 +57,12 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     ) {
     }
 
+    /// Kong patch: a batch of acknowledgements measured a round trip. `rtt` is the time the packet
+    /// sent at `sent` took, less the time the peer held its acknowledgement back. Called after
+    /// [`Self::on_end_acks`]; the round trip [`Self::on_ack`] sees is the one before.
+    #[allow(unused_variables)]
+    fn on_rtt_sample(&mut self, now: Instant, sent: Instant, rtt: Duration) {}
+
     /// Packets were deemed lost or marked congested
     ///
     /// `in_persistent_congestion` indicates whether all packets sent within the persistent

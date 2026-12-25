@@ -1714,6 +1714,7 @@ impl TokenLog for SimpleTokenLog {
 }
 
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "a test has a single one")]
 pub(super) enum Routing {
     Basic(BasicRouting),
     SimpleFirewall(SimpleFirewallRouting),
@@ -2351,6 +2352,9 @@ pub(super) struct BwLimitedRouting {
     limiter_server_to_client: Limiter,
 
     latency: Duration,
+
+    rough_to_server: Rough,
+    rough_to_client: Rough,
 }
 
 /// Tunable parameters for [`BwLimitedRouting`].
@@ -2390,11 +2394,55 @@ impl BwLimitedRouting {
             limiter_client_to_server: Limiter::new(bytes_per_second, buffer_size, now),
             limiter_server_to_client: Limiter::new(bytes_per_second, buffer_size, now),
             latency,
+            rough_to_server: Rough::default(),
+            rough_to_client: Rough::default(),
         }
+    }
+
+    /// Makes the road rough in both directions.
+    pub(super) fn with_rough(mut self, rough: Rough) -> Self {
+        self.rough_to_server = Rough {
+            seed: rough.seed + 1,
+            ..rough.clone()
+        };
+        self.rough_to_client = rough;
+        self
     }
 
     pub(super) fn set_latency(&mut self, latency: Duration) {
         self.latency = latency;
+    }
+
+    /// The rate from now on. What waits already keeps its place.
+    pub(super) fn set_rate(&mut self, bytes_per_second: u64, queue: Duration) {
+        for l in [
+            &mut self.limiter_client_to_server,
+            &mut self.limiter_server_to_client,
+        ] {
+            l.plan = vec![(l.finished_sending_at, bytes_per_second)];
+            l.max_queue = queue;
+        }
+    }
+
+    /// The bytes per second the road carries from each of these times on, for what waits as well. A
+    /// rate of 0 is a road that stands still, as a relay does whose TCP connection waits for a lost
+    /// packet.
+    pub(super) fn set_plan(&mut self, plan: Vec<(Instant, u64)>, queue: Duration) {
+        for l in [
+            &mut self.limiter_client_to_server,
+            &mut self.limiter_server_to_client,
+        ] {
+            l.plan = plan.clone();
+            l.max_queue = queue;
+        }
+    }
+
+    /// Loses so many packets per thousand from now on, in both directions.
+    pub(super) fn set_loss(&mut self, loss: u32) {
+        for rough in [&mut self.rough_to_server, &mut self.rough_to_client] {
+            rough.loss = loss;
+            rough.left_to_lose = 0;
+        }
     }
 
     fn public_server_addr(&self) -> SocketAddr {
@@ -2407,10 +2455,14 @@ impl BwLimitedRouting {
                 .limiter_client_to_server
                 .time_of_send(now, transmit.size)
             {
+                let Some(recv_time) = self.rough_to_server.arrival(sent_time + self.latency, now)
+                else {
+                    return RoutingDecision::Drop;
+                };
                 RoutingDecision::Deliver {
                     src: self.client_addr,
                     dst: Some(transmit.destination.ip()),
-                    recv_time: sent_time + self.latency,
+                    recv_time,
                     congestion_experienced,
                 }
             } else {
@@ -2428,10 +2480,14 @@ impl BwLimitedRouting {
                 .limiter_server_to_client
                 .time_of_send(now, transmit.size)
             {
+                let Some(recv_time) = self.rough_to_client.arrival(sent_time + self.latency, now)
+                else {
+                    return RoutingDecision::Drop;
+                };
                 RoutingDecision::Deliver {
                     src: self.server_addr,
                     dst: Some(transmit.destination.ip()),
-                    recv_time: sent_time + self.latency,
+                    recv_time,
                     congestion_experienced,
                 }
             } else {
@@ -2444,9 +2500,82 @@ impl BwLimitedRouting {
     }
 }
 
+/// What a radio link, a busy receiver or a coarse timer do to a road.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Rough {
+    /// A packet waits up to this long more. None overtakes another.
+    pub(super) jitter: Duration,
+    /// The road delivers only once every so long, all it has at once.
+    pub(super) step: Duration,
+    /// Packets lost per thousand, in runs of `run` that last [`Self::LONGEST_RUN`] at most.
+    pub(super) loss: u32,
+    pub(super) run: u32,
+    /// The road runs over TCP, as a relay does: a packet it loses arrives so much later, twice as
+    /// much when it is lost again, and everything behind it waits for it.
+    pub(super) again: Duration,
+    pub(super) seed: u64,
+    pub(super) left_to_lose: u32,
+    pub(super) run_until: Option<Instant>,
+    pub(super) last: Option<Instant>,
+    pub(super) epoch: Option<Instant>,
+}
+
+impl Rough {
+    /// What disturbs a road is over after a while, whether or not packets came meanwhile.
+    const LONGEST_RUN: Duration = Duration::from_millis(10);
+
+    /// xorshift, so that a run can be repeated.
+    fn next(&mut self) -> u64 {
+        let mut x = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.seed = x;
+        x >> 11
+    }
+
+    /// When a packet due at `due` arrives, or `None` when it is lost.
+    fn arrival(&mut self, due: Instant, now: Instant) -> Option<Instant> {
+        let mut at = due;
+        if !self.again.is_zero() {
+            let mut wait = self.again;
+            while self.next() % 1000 < u64::from(self.loss) && wait <= 8 * self.again {
+                at += wait;
+                wait *= 2;
+            }
+        } else if self.loss > 0 {
+            if self.left_to_lose > 0 && self.run_until.is_some_and(|until| now < until) {
+                self.left_to_lose -= 1;
+                return None;
+            }
+            let run = self.run.max(1);
+            if self.next() % (1000 * u64::from(run)) < u64::from(self.loss) {
+                self.left_to_lose = run - 1;
+                self.run_until = Some(now + Self::LONGEST_RUN);
+                return None;
+            }
+        }
+        if !self.jitter.is_zero() {
+            at += Duration::from_nanos(self.next() % self.jitter.as_nanos() as u64);
+        }
+        if !self.step.is_zero() {
+            let epoch = *self.epoch.get_or_insert(now);
+            let step = self.step.as_nanos();
+            let n = (at - epoch).as_nanos().div_ceil(step);
+            at = epoch + Duration::from_nanos((n * step) as u64);
+        }
+        if let Some(last) = self.last {
+            at = cmp::max(at, last);
+        }
+        self.last = Some(at);
+        Some(at)
+    }
+}
+
 #[derive(Debug)]
 struct Limiter {
-    time_per_byte: Duration,
+    /// Bytes per second from each of these times on.
+    plan: Vec<(Instant, u64)>,
     finished_sending_at: Instant,
     max_queue: Duration,
 }
@@ -2457,10 +2586,30 @@ impl Limiter {
         let time_per_byte = Duration::from_nanos(ONE_SEC_IN_NANOS / bytes_per_second);
         let max_queue = buffer_size * time_per_byte;
         Self {
-            time_per_byte,
+            plan: vec![(now, bytes_per_second)],
             max_queue,
             finished_sending_at: now,
         }
+    }
+
+    /// When the last of so many bytes has left, if the first one leaves at `at`.
+    fn finish(&self, mut at: Instant, num_bytes: usize) -> Instant {
+        let mut left = num_bytes as f64;
+        for (i, &(_, rate)) in self.plan.iter().enumerate() {
+            let until = self.plan.get(i + 1).map(|&(from, _)| from);
+            if until.is_some_and(|until| until <= at) {
+                continue;
+            }
+            let need = Duration::from_secs_f64(left / (rate as f64).max(1e-3));
+            match until {
+                Some(until) if at + need > until => {
+                    left -= rate as f64 * (until - at).as_secs_f64();
+                    at = until;
+                }
+                _ => return at + need,
+            }
+        }
+        at
     }
 
     fn time_of_send(&mut self, now: Instant, num_bytes: usize) -> Option<(Instant, bool)> {
@@ -2468,8 +2617,7 @@ impl Limiter {
             return None;
         }
 
-        self.finished_sending_at =
-            cmp::max(now, self.finished_sending_at) + num_bytes as u32 * self.time_per_byte;
+        self.finished_sending_at = self.finish(cmp::max(now, self.finished_sending_at), num_bytes);
 
         // We mark the CE bit once the queue is 50% full
         let experienced_congestion = self.finished_sending_at > now + self.max_queue / 2;

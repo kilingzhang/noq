@@ -230,12 +230,23 @@ impl SendBuffer {
     }
 
     /// Discard a range of acknowledged stream data
-    pub(super) fn ack(&mut self, mut range: Range<u64>) {
+    ///
+    /// Kong patch: returns how many bytes of it were not acknowledged before, and forgets those
+    /// that waited to be sent again: data that goes on two paths is acknowledged by whichever
+    /// is first.
+    pub(super) fn ack(&mut self, mut range: Range<u64>) -> u64 {
         // Clamp the range to data which is still tracked
         let base_offset = self.fully_acked_offset();
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
+        let known: u64 = self
+            .acks
+            .iter_range(range.clone())
+            .map(|known| known.end - known.start)
+            .sum();
+        let new = range.end - range.start - known;
+        self.retransmits.remove(range.clone());
         self.acks.insert(range);
 
         while self.acks.min() == Some(self.fully_acked_offset()) {
@@ -249,6 +260,7 @@ impl SendBuffer {
         // We have to do this since we have just dropped the data, and asking
         // for non-present data would be an error.
         self.retransmits.remove(0..self.fully_acked_offset());
+        new
     }
 
     /// Compute the next range to transmit on this stream and update state to account for that
@@ -353,6 +365,11 @@ impl SendBuffer {
         self.data.range().end
     }
 
+    /// Kong patch: the first offset that hasn't been sent even once
+    pub(super) fn unsent(&self) -> u64 {
+        self.unsent
+    }
+
     /// Whether all sent data has been acknowledged
     pub(super) fn is_fully_acked(&self) -> bool {
         self.data.len() == 0
@@ -408,6 +425,23 @@ mod tests {
             buf.poll_transmit(58),
             (MSG.len() as u64..MSG.len() as u64, true)
         );
+    }
+
+    /// Kong patch: data that goes on two paths is acknowledged twice.
+    #[test]
+    fn acknowledged_data_goes_no_more() {
+        let mut buf = SendBuffer::new();
+        buf.write(&[0; 1000][..]);
+        assert_eq!(buf.poll_transmit(1400), (0..1000, true));
+        buf.retransmit(0..1000);
+        assert_eq!(buf.ack(200..300), 100);
+        assert_eq!(buf.ack(100..400), 200);
+        assert_eq!(buf.poll_transmit(1400), (0..100, true));
+        assert_eq!(buf.poll_transmit(1400), (400..1000, true));
+        assert!(!buf.has_unsent_data());
+        assert_eq!(buf.ack(0..1000), 700);
+        assert_eq!(buf.ack(0..1000), 0);
+        assert!(buf.is_fully_acked());
     }
 
     #[test]

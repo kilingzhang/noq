@@ -42,10 +42,12 @@ pub(crate) enum ConnTimer {
     ///
     /// Fires at initial PTO intervals to retransmit probes that got no PATH_RESPONSE.
     NatTraversalProbeRetry = 6,
+    /// Kong patch: when data under way on a path that was left goes again on the one for data
+    BringAlong = 7,
 }
 
 impl ConnTimer {
-    const VALUES: [Self; 7] = [
+    const VALUES: [Self; 8] = [
         Self::Idle,
         Self::Close,
         Self::KeyDiscard,
@@ -53,6 +55,7 @@ impl ConnTimer {
         Self::PushNewCid,
         Self::NoAvailablePath,
         Self::NatTraversalProbeRetry,
+        Self::BringAlong,
     ];
 }
 
@@ -74,10 +77,12 @@ pub(crate) enum PathTimer {
     MaxAckDelay = 6,
     /// When to clean up state for an abandoned path
     PathDrained = 7,
+    /// Kong patch: when to say the end of a message a second time
+    SayAgain = 8,
 }
 
 impl PathTimer {
-    pub(super) const VALUES: [Self; 8] = [
+    pub(super) const VALUES: [Self; 9] = [
         Self::LossDetection,
         Self::PathIdle,
         Self::PathValidationFailed,
@@ -86,6 +91,7 @@ impl PathTimer {
         Self::Pacing,
         Self::MaxAckDelay,
         Self::PathDrained,
+        Self::SayAgain,
     ];
 }
 

@@ -83,6 +83,72 @@ const PROBE_RTT_INTERVAL_SEC: u64 = 5;
 /// equivalent to BBR.LossThresh: A constant specifying the maximum tolerated per-round-trip packet
 /// loss rate when probing for bandwidth (the default is 2%).
 const LOSS_THRESH: f64 = 0.02;
+/// Kong patch: `bbr_extra_acked_max_us` of Linux: the most time at the path's rate that
+/// [`Bbr3::extra_acked`] adds to the window.
+const EXTRA_ACKED_MAX: Duration = Duration::from_millis(100);
+/// Kong patch: the same for a path that stands still at times (see [`DelayWatch::stopped`]).
+const EXTRA_ACKED_MAX_STOPS: Duration = Duration::from_secs(1);
+/// Kong patch: this many separate runs of losses in one round trip can be congestion. A queue that
+/// overflows, or a policer, drops packets all through the round trip; a radio loses one run.
+const CONGESTION_LOSS_RUNS: u64 = 3;
+/// Kong patch: a probe goes on while a round trip raises the rate by this much.
+const PROBE_GROWTH: f64 = 1.05;
+/// Kong patch: a probe that raised the rate by this much is followed by the next one at once.
+const PROBE_AGAIN_GROWTH: f64 = 1.1;
+/// Kong patch: a round trip this much above the usual one is late, or three quarters of it on a
+/// long path.
+const LATE_DELAY: Duration = Duration::from_millis(30);
+/// Kong patch: how long every round trip has to be late, or half the usual one on a long path,
+/// before it is no longer jitter.
+const LATE_TIME: Duration = Duration::from_millis(40);
+/// Kong patch: a round trip this much above the usual one, or three times that, is late whatever
+/// else holds up packets: a path that stands still at times, or a sender that is still finding out
+/// what the path carries and fills it on purpose.
+const FAR_LATE_DELAY: Duration = Duration::from_secs(1);
+const LATE_SAMPLES: u32 = 8;
+/// Kong patch: an application that sends at a rate of its own fills a path that is late when it
+/// sends this much more than arrives, and round trips take longer and longer. Otherwise what waits
+/// there is not its own.
+const OVERRUN: f64 = 1.25;
+/// Kong patch: a path of which nothing was heard for this long although something was due stood
+/// still.
+const STOP: Duration = Duration::from_millis(100);
+/// Kong patch: for how long a path that stood still is expected to do so again.
+const STOPS_FOR: Duration = Duration::from_secs(10);
+/// Kong patch: how long to look at such a path, instead of [`LATE_TIME`].
+const STOPS_TIME: Duration = Duration::from_millis(500);
+/// Kong patch: packets the start phase may send at once beyond what the path is known to carry. A
+/// relay keeps 512 for a device, and this is not the only link that sends to it.
+const AHEAD: u64 = 256;
+/// Kong patch: round trips this close to each other are the same, on however short a path.
+const SAME_DELAY: Duration = Duration::from_millis(1);
+/// Kong patch: how fast to send between probes while something waits, as a share of what arrives.
+/// The largest rate seen is a little more than the path carries, by a twentieth where jitter
+/// bunches up the acknowledgements, and in the seconds between two probes that added up to a round
+/// trip.
+const WAITING_PACING_GAIN: f64 = 0.97;
+/// Kong patch: the least of [`Bbr3::bw`] to send then. What seems to wait may be a path that takes
+/// a little longer than before.
+const LEAST_PACING_GAIN: f64 = 0.9;
+/// Kong patch: the share of the window's gain that counts for the usual round trip instead of the
+/// shortest.
+const USUAL_CWND_SHARE: f64 = 0.65;
+/// Kong patch: so many samples with little in flight show what the path takes.
+const CALM_SAMPLES: u32 = 4;
+/// Kong patch: a path that carries this share of its rate is as fast as before.
+const AS_FAST: f64 = 0.85;
+/// Kong patch: for how long a path that became slower is asked more often whether that is over.
+const DIP_TIME: Duration = Duration::from_secs(10);
+/// Kong patch: how often it is asked, or every four round trips.
+const DIP_WAIT: Duration = Duration::from_millis(150);
+/// Kong patch: how fast the rate may grow once it does, up to what the path carried before.
+const DIP_GAIN: f64 = STARTUP_PACING_GAIN;
+/// Kong patch: asked that often, what one probe left waiting has to be gone before the next.
+const DIP_DOWN_GAIN: f64 = 0.75;
+/// Kong patch: the most [`Bbr3::path_loss`] is believed.
+const MAX_PATH_LOSS: f64 = 0.1;
+/// Kong patch: [`Bbr3::path_loss`] follows the losses over about this many packets.
+const PATH_LOSS_PACKETS: f64 = 1000.0;
 
 /// equivalent to BBR.Beta: A constant specifying the default multiplicative decrease to make upon
 /// each round trip during which the connection detects packet loss (the value is 0.7).
@@ -174,6 +240,8 @@ enum BbrState {
 /// equivalent to BBR.ack_phase states <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6>
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AckPhase {
+    /// equivalent to ACKS_INIT: no probe is under way and none is being judged
+    Init,
     /// equivalent to ACKS_PROBE_STARTING
     ProbeStarting,
     /// equivalent to ACKS_PROBE_STOPPING
@@ -182,6 +250,163 @@ enum AckPhase {
     Refilling,
     /// equivalent to ACKS_PROBE_FEEDBACK
     ProbeFeedback,
+}
+
+/// Kong patch: the path's delay, watched for changes the model follows only seconds later.
+#[derive(Debug, Clone, Copy, Default)]
+struct DelayWatch {
+    /// What a round trip takes with the queue empty, jitter included. Measured whenever little is
+    /// in flight on purpose: in ProbeRTT and by [`DelayCheck`].
+    calm: Option<Duration>,
+    /// The smallest sample of the round trip under way, and which one that is.
+    least: Option<Duration>,
+    round: u64,
+    /// The samples `calm` is being taken from: their sum and number.
+    calm_sum: Duration,
+    calm_count: u32,
+    /// Since when every sample has been far above `calm`.
+    late: Option<Late>,
+    /// When the path was last heard of, and `C.delivered` then.
+    heard: Option<(Instant, u64)>,
+    /// The path stood still and has just been heard of again.
+    stop: Option<Stop>,
+    /// When it last stood still and then delivered at once what had been on its way. That is what
+    /// a relay does, which runs over TCP: everything behind a lost packet waits until that has
+    /// come again, a quarter of a second later, every few packets on a busy relay. What is
+    /// late there says nothing about how much the path carries.
+    stopped: Option<Instant>,
+    /// When the path last had far more waiting than it carries.
+    choked: Option<Instant>,
+    /// Even the smallest sample of the last round trip was above `calm`.
+    waits: Option<Waits>,
+}
+
+/// Kong patch: something has been waiting in front of the path for a round trip or longer.
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    since: Instant,
+    /// `C.delivered` then.
+    delivered: u64,
+    /// The pacing gain that lets it drain.
+    gain: f64,
+}
+
+/// Kong patch: samples far above the usual.
+#[derive(Debug, Clone, Copy)]
+struct Late {
+    arrivals: Arrivals,
+    /// The first of them.
+    first: Duration,
+    /// `C.lost` and `C.inflight` when they began.
+    lost: u64,
+    inflight: u64,
+    /// Whether the application had less to send than the path carries.
+    app_limited: bool,
+}
+
+/// Kong patch: the end of a time in which nothing was heard of the path.
+#[derive(Debug, Clone, Copy)]
+struct Stop {
+    /// How long it stood still, and when that was over.
+    length: Duration,
+    since: Instant,
+    /// `C.delivered` before.
+    delivered: u64,
+    /// What was on its way.
+    inflight: u64,
+}
+
+/// Kong patch: what arrived since `since`, while something waited in front of the path. That is
+/// all the path carries.
+#[derive(Debug, Clone, Copy)]
+struct Arrivals {
+    since: Instant,
+    /// `C.delivered` then.
+    delivered: u64,
+    samples: u32,
+}
+
+impl Arrivals {
+    fn new(since: Instant, delivered: u64) -> Self {
+        Self {
+            since,
+            delivered,
+            samples: 0,
+        }
+    }
+
+    /// Counts a sample. Returns the bytes per second once there are enough, and `least` is over.
+    fn rate(&mut self, now: Instant, delivered: u64, least: Duration) -> Option<f64> {
+        self.samples += 1;
+        let took = now - self.since;
+        (self.samples >= LATE_SAMPLES && took >= least)
+            .then(|| (delivered - self.delivered) as f64 / took.as_secs_f64())
+    }
+}
+
+/// Kong patch: the path became slower a moment ago. A radio or a busy relay is often as fast as
+/// before soon after.
+#[derive(Debug, Clone, Copy)]
+struct Dip {
+    /// The largest rate before.
+    bw: f64,
+    until: Instant,
+    /// How long to wait before asking for more.
+    wait: Duration,
+}
+
+/// Kong patch: the path's delay rose and stayed up. Either the path became slower and the sender's
+/// own data waits in front of it, or the path became longer. The two need opposite answers, and
+/// one look tells them apart: the less is in flight, the less waits, and a longer path takes its
+/// time all the same.
+#[derive(Debug, Clone, Copy)]
+struct DelayCheck {
+    /// The largest rate before.
+    max_bw: f64,
+    cwnd: u64,
+    /// The largest rate at which what waited arrived.
+    fastest: f64,
+    /// Bytes in flight until the check is over.
+    inflight: u64,
+    /// The path is as fast as before. What waits only has to drain, and the path stays full
+    /// meanwhile.
+    only_drain: bool,
+    /// What arrives of what waited.
+    arrivals: Arrivals,
+    /// The same for longer, on a path that stands still at times.
+    arrivals_sure: Arrivals,
+    /// When no more than `inflight` was in flight, and in which round trip.
+    drained: Option<Instant>,
+    round: u64,
+    /// What a round trip took with twice as much in flight, or more.
+    with_more: Option<Duration>,
+}
+
+/// Kong patch: what the start phase sent beyond what the path is known to carry.
+///
+/// The start phase sends 2.77 times as much as the path carried so far, and lasts until three round
+/// trips in a row bring no more. On a link that carries requests and a file now and then that never
+/// happens, so every file left as a single burst, and a relay lost up to half of it.
+#[derive(Debug, Clone, Copy)]
+struct Ahead {
+    /// So many bytes at `at`.
+    bytes: f64,
+    at: Option<Instant>,
+    /// `BBR.max_bw` when this round trip began.
+    round_bw: f64,
+    /// The last round trip brought so much more that nobody knows yet what the path carries.
+    climbs: bool,
+}
+
+/// Kong patch: what one round trip delivered and lost.
+#[derive(Debug, Clone, Copy, Default)]
+struct LossRound {
+    /// `C.delivered` when the round trip began.
+    delivered: u64,
+    /// `C.lost` when the round trip began.
+    lost: u64,
+    /// Separate runs of consecutive lost packets.
+    runs: u64,
 }
 
 /// Description of a packet for the purposes of analysis through BBR3
@@ -525,6 +750,31 @@ pub struct Bbr3 {
     bw_probe_samples: bool,
     /// equivalent to BBR.loss_round_delivered: C.delivered during the first loss of the round
     loss_round_delivered: u64,
+    /// Kong patch: how far the start phase is ahead of the path.
+    ahead: Ahead,
+    /// Kong patch: the path's delay.
+    delay: DelayWatch,
+    /// Kong patch: the check of a delay that rose, while it runs.
+    delay_check: Option<DelayCheck>,
+    /// Kong patch: what the path carried before it became slower.
+    dip: Option<Dip>,
+    /// Kong patch: rates measured with packets sent before this say what the path carried then.
+    rates_since: Option<Instant>,
+    /// Kong patch: `max_bw` when this probe last found more.
+    probe_bw: f64,
+    /// Kong patch: the round trip in which the results of this probe began to arrive.
+    probe_feedback_round: u64,
+    /// Kong patch: `BBR.max_bw` when the last probe began.
+    probe_from_bw: f64,
+    /// Kong patch: the last probe for bandwidth ended because the application had no more to send.
+    probe_was_dry: bool,
+    /// Kong patch: the round trip whose losses are being counted.
+    loss_round: LossRound,
+    /// Kong patch: separate runs of lost packets in the round trip before.
+    loss_runs_before: u64,
+    /// Kong patch: the share of its packets the path loses whatever the sender does, measured
+    /// between probes.
+    path_loss: f64,
     /// equivalent to BBR.loss_in_round: flag set to true when loss occurs during the round
     loss_in_round: bool,
     /// equivalent to BBR.loss_events_in_round: count of discontiguous loss events
@@ -690,6 +940,23 @@ impl Bbr3 {
             in_recovery: false,
             reno_rounds_bound: RENO_ROUNDS_BOUNDS[0],
             loss_round_delivered: 0,
+            ahead: Ahead {
+                bytes: 0.0,
+                at: None,
+                round_bw: 0.0,
+                climbs: true,
+            },
+            delay: DelayWatch::default(),
+            delay_check: None,
+            dip: None,
+            rates_since: None,
+            probe_bw: 0.0,
+            probe_feedback_round: 0,
+            probe_from_bw: 0.0,
+            probe_was_dry: false,
+            loss_round: LossRound::default(),
+            loss_runs_before: 0,
+            path_loss: 0.0,
             loss_in_round: false,
             probe_rtt_done_stamp: None,
             probe_rtt_round_done: false,
@@ -709,6 +976,7 @@ impl Bbr3 {
         self.update_latest_delivery_signals();
         self.update_congestion_signals(p);
         self.update_ack_aggregation(now);
+        self.note_climb();
         self.check_full_bw_reached();
         self.check_startup_done();
         self.check_drain_done(now);
@@ -744,11 +1012,448 @@ impl Bbr3 {
         }
         self.adapt_lower_bounds_from_congestion();
         self.loss_in_round = false;
+        self.learn_path_loss();
+        self.loss_runs_before = self.loss_round.runs;
+        self.loss_round = LossRound {
+            delivered: self.delivered,
+            lost: self.lost,
+            runs: 0,
+        };
+    }
+
+    /// Kong patch: follows the path's delay, once for every round trip measured.
+    ///
+    /// BBR keeps its rate for two probes and its round trip for ten seconds. On a path that became
+    /// slower it keeps up to a window of its former size waiting, a second or more on a slow
+    /// line. On one that became longer, such as a link that moves from the LAN to another road,
+    /// its window stays a small part of what the path needs, and with it the rate it measures.
+    fn watch_delay(&mut self, now: Instant, sent: Instant, sample: Duration) {
+        self.watch_stops(now, sent, sample);
+        if let Some(check) = self.delay_check {
+            self.follow_delay_check(check, now, sent, sample);
+            return;
+        }
+        let calm = self.usual();
+        let far = sample > calm + Self::far_late_by(calm);
+        if self.state == BbrState::ProbeRtt && !far {
+            self.delay.late = None;
+            // Between the time the queue drained and the end of the phase.
+            if self.probe_rtt_done_stamp.is_some() && self.probe_rtt_round_done {
+                self.note_calm(sample);
+            }
+            return;
+        }
+        self.take_calm(self.max_bw);
+        let least = self.delay.least.unwrap_or(sample);
+        self.delay.least = Some(Ord::min(least, sample));
+        if self.delay.round != self.round_count {
+            self.delay.round = self.round_count;
+            self.end_delay_round(now);
+        }
+        let calm = self.usual();
+        let far = sample > calm + Self::far_late_by(calm);
+        if sample <= calm + Self::late_by(calm) || (self.stops(now) && !far) {
+            self.delay.late = None;
+            return;
+        }
+        // What arrived while the application had little to send says nothing about the path.
+        let app_limited = self.app_limited != 0;
+        let mut late = self
+            .delay
+            .late
+            .filter(|late| late.app_limited == app_limited)
+            .unwrap_or_else(|| Late {
+                arrivals: Arrivals::new(now, self.delivered),
+                first: sample,
+                lost: self.lost,
+                inflight: self.inflight,
+                app_limited,
+            });
+        let look = self.look(calm);
+        let bw = late.arrivals.rate(now, self.delivered, look);
+        self.delay.late = Some(late);
+        let Some(bw) = bw else {
+            return;
+        };
+        if !self.full_bw_reached && self.app_limited == 0 && bw >= self.max_bw / 2.0 && !far {
+            // Startup fills the queue on purpose, and ends by itself.
+            return;
+        }
+        if app_limited {
+            let arrived = self.delivered - late.arrivals.delivered;
+            let gone = arrived + self.lost.saturating_sub(late.lost);
+            let sent = (gone + self.inflight).saturating_sub(late.inflight);
+            let took = now - late.arrivals.since;
+            let growth = sample.saturating_sub(late.first).as_secs_f64() / took.as_secs_f64();
+            if (sent as f64) < OVERRUN * arrived as f64 || growth < OVERRUN - 1.0 {
+                return;
+            }
+        }
+        // A queue is waiting, so what arrived in this time is all the path carries now.
+        self.full_bw_reached = true;
+        let max_bw = self.max_bw;
+        self.start_delay_check(now, bw);
+        if far && bw < AS_FAST * max_bw {
+            self.delay.choked = Some(now);
+        }
+    }
+
+    /// Kong patch: the round trip to expect with little under way. On a line that carries very
+    /// little the few packets that are always under way take longer than the path.
+    fn usual(&self) -> Duration {
+        let calm = self.delay.calm.unwrap_or(self.min_rtt);
+        Ord::max(calm, self.least_takes(self.max_bw))
+    }
+
+    /// Kong patch: how long the smallest window takes at a rate of `bw`.
+    fn least_takes(&self, bw: f64) -> Duration {
+        Duration::from_secs_f64((self.min_pipe_cwnd as f64 / bw.max(1.0)).min(10.0))
+    }
+
+    /// Kong patch: notices when the path stood still and then delivered at once what had been on
+    /// its way. A slow path delivers no faster after a stop than before.
+    fn watch_stops(&mut self, now: Instant, sent: Instant, sample: Duration) {
+        let calm = self.delay.calm.unwrap_or(self.min_rtt);
+        let (heard, delivered) = self
+            .delay
+            .heard
+            .replace((now, self.delivered))
+            .unwrap_or((now, self.delivered));
+        let due = Ord::max(heard, sent.checked_add(calm).unwrap_or(now));
+        let length = now.saturating_duration_since(due);
+        if length >= Ord::max(calm / 4, STOP) {
+            self.delay.stop = Some(Stop {
+                length,
+                since: now,
+                delivered,
+                inflight: self.inflight + (self.delivered - delivered),
+            });
+        }
+        let Some(stop) = self.delay.stop else {
+            return;
+        };
+        let took = now - stop.since;
+        if took > stop.length / 8 {
+            self.delay.stop = None;
+            return;
+        }
+        let arrived = self.delivered - stop.delivered;
+        // An application that has little to send sent it at this rate.
+        let sent = stop.inflight as f64 / (calm + stop.length).as_secs_f64();
+        let at_its_rate = sent.min(self.max_bw) * (took + stop.length / 2).as_secs_f64();
+        let at_once = arrived as f64 >= 2.0 * self.max_bw * took.as_secs_f64();
+        if arrived >= u64::from(LATE_SAMPLES) * self.smss
+            && at_once
+            && arrived as f64 >= at_its_rate
+        {
+            self.delay.stop = None;
+            self.delay.stopped = Some(now);
+            if sample <= calm + Self::far_late_by(calm) {
+                self.forget_delay_check();
+            }
+        }
+    }
+
+    /// Kong patch: whether the path stood still lately.
+    fn stops(&self, now: Instant) -> bool {
+        self.delay
+            .stopped
+            .is_some_and(|stopped| now.saturating_duration_since(stopped) < STOPS_FOR)
+    }
+
+    /// Kong patch: the path only stood still, so everything is as before the check.
+    fn forget_delay_check(&mut self) {
+        let Some(check) = self.delay_check.take() else {
+            return;
+        };
+        self.rates_since = None;
+        self.restart_max_bw(check.max_bw.max(self.max_bw));
+        self.update_max_inflight();
+        self.cwnd = Ord::max(self.cwnd, Ord::min(check.cwnd, self.max_inflight));
+        self.update_control_parameters();
+    }
+
+    fn start_delay_check(&mut self, now: Instant, bw: f64) {
+        self.delay.late = None;
+        let calm = self.delay.calm.unwrap_or(self.min_rtt);
+        self.delay.calm = Some(calm);
+        let mut check = DelayCheck {
+            max_bw: self.max_bw,
+            cwnd: match self.state {
+                BbrState::ProbeRtt => Ord::max(self.cwnd, self.prior_cwnd),
+                _ => self.cwnd,
+            },
+            fastest: bw,
+            inflight: 0,
+            only_drain: bw >= AS_FAST * self.max_bw,
+            arrivals: Arrivals::new(now, self.delivered),
+            arrivals_sure: Arrivals::new(now, self.delivered),
+            drained: None,
+            round: 0,
+            with_more: None,
+        };
+        if check.only_drain {
+            check.inflight = self.holds(self.max_bw, calm);
+        } else {
+            self.empty_queue(&mut check, now, calm, bw);
+        }
+        self.delay_check = Some(check);
+    }
+
+    /// Kong patch: goes on with a check on a path that carries `bw`, and lets the queue run empty.
+    fn empty_queue(&mut self, check: &mut DelayCheck, now: Instant, calm: Duration, bw: f64) {
+        check.only_drain = false;
+        // Half of what the path holds leaves no doubt.
+        check.inflight = Ord::max(self.holds(bw, calm) / 2, self.min_pipe_cwnd);
+        check.arrivals = Arrivals::new(now, self.delivered);
+        check.arrivals_sure = check.arrivals;
+        check.drained = None;
+        self.delay.calm_sum = Duration::ZERO;
+        self.delay.calm_count = 0;
+        self.rates_since = Some(now);
+        self.restart_max_bw(bw);
+    }
+
+    /// Kong patch: how much a path holds without a queue.
+    fn holds(&self, bw: f64, calm: Duration) -> u64 {
+        Ord::max((bw * calm.as_secs_f64()) as u64, self.min_pipe_cwnd)
+    }
+
+    /// Kong patch: for how long to look at a path whose usual round trip is `calm` before what
+    /// arrived says how much it carries.
+    fn look(&self, calm: Duration) -> Duration {
+        let least = match self.delay.stopped {
+            Some(_) => STOPS_TIME,
+            None => LATE_TIME,
+        };
+        Ord::max(calm / 2, least)
+    }
+
+    /// Kong patch: how far above the usual round trip `calm` one is late.
+    fn late_by(calm: Duration) -> Duration {
+        Ord::max(calm * 3 / 4, LATE_DELAY)
+    }
+
+    /// Kong patch: the same for a path that may be late for other reasons (see [`FAR_LATE_DELAY`]).
+    fn far_late_by(calm: Duration) -> Duration {
+        Ord::max(calm * 3, FAR_LATE_DELAY)
+    }
+
+    /// Kong patch: looks at the smallest sample of the round trip that ended.
+    fn end_delay_round(&mut self, now: Instant) {
+        let Some(least) = self.delay.least.take() else {
+            return;
+        };
+        let calm = match self.delay.calm {
+            Some(calm) => {
+                if least < calm {
+                    self.delay.calm = Some(calm - (calm - least) / 4);
+                }
+                calm
+            }
+            // What never filled the path has not seen it calm down either.
+            None => self.probe_rtt_min_delay,
+        };
+        // ProbeRTT empties the path to see how long it is, and for a fifth of a second lets out
+        // half of what the path carries. A round trip as short as with an empty queue shows the
+        // same for nothing. Without this, a screen that uses most of the path stuttered every
+        // five seconds.
+        if least <= calm.saturating_add(Ord::max(calm / 16, SAME_DELAY)) {
+            self.probe_rtt_min_stamp = Some(now);
+            self.delay.waits = None;
+            return;
+        }
+        let waits = self.delay.waits.get_or_insert(Waits {
+            since: now,
+            delivered: self.delivered,
+            gain: WAITING_PACING_GAIN,
+        });
+        if now > waits.since {
+            let arrived = (self.delivered - waits.delivered) as f64;
+            let carries = arrived / (now - waits.since).as_secs_f64();
+            waits.gain = (WAITING_PACING_GAIN * carries / self.bw.max(1.0))
+                .clamp(LEAST_PACING_GAIN, WAITING_PACING_GAIN);
+        }
+    }
+
+    /// Kong patch: the largest rate is `bw` from here on, whatever was seen before.
+    fn restart_max_bw(&mut self, bw: f64) {
+        self.max_bw_filter = MaxFilter::new(MAX_BW_FILTER_LEN as u64);
+        self.max_bw_filter
+            .update_max(self.cycle_count, math::round(bw) as u64);
+        self.max_bw = self.max_bw_filter.get_max() as f64;
+        self.bound_bw_for_model();
+        self.update_control_parameters();
+    }
+
+    /// Kong patch: how long the path takes that took `before`, and now `sample` with the smallest
+    /// window under way, at a rate of `bw`.
+    fn without_least(&self, before: Duration, sample: Duration, bw: f64) -> Duration {
+        match sample > before {
+            true => Ord::max(before, sample.saturating_sub(self.least_takes(bw))),
+            false => sample,
+        }
+    }
+
+    fn note_calm(&mut self, sample: Duration) {
+        self.delay.calm_sum += sample;
+        self.delay.calm_count += 1;
+    }
+
+    /// Kong patch: takes the mean of the samples noted while little was in flight, on a path that
+    /// carries `bw`.
+    fn take_calm(&mut self, bw: f64) {
+        if self.delay.calm_count > 0 {
+            let before = self.delay.calm.unwrap_or(self.min_rtt);
+            let calm = self.delay.calm_sum / self.delay.calm_count;
+            self.delay.calm = Some(self.without_least(before, calm, bw));
+            self.delay.calm_sum = Duration::ZERO;
+            self.delay.calm_count = 0;
+        }
+    }
+
+    fn follow_delay_check(
+        &mut self,
+        mut check: DelayCheck,
+        now: Instant,
+        sent: Instant,
+        sample: Duration,
+    ) {
+        let calm = self.delay.calm.unwrap_or(self.min_rtt);
+        let usual = Ord::max(calm, self.least_takes(self.max_bw));
+        let Some(drained) = check.drained else {
+            // What waited arrives as fast as the path carries it. One that was slow for a moment,
+            // or stood still, shows here that it is over, and one that became slower only now
+            // that it did.
+            let quick = check
+                .arrivals
+                .rate(now, self.delivered, Ord::max(calm / 2, LATE_TIME));
+            let sure = check
+                .arrivals_sure
+                .rate(now, self.delivered, self.look(usual));
+            if let Some(bw) = quick {
+                let bw = bw.min(check.max_bw);
+                check.arrivals = Arrivals::new(now, self.delivered);
+                check.fastest = check.fastest.max(bw);
+                if !check.only_drain && bw > self.max_bw {
+                    self.empty_queue(&mut check, now, calm, bw);
+                }
+            }
+            if let Some(bw) = sure {
+                check.arrivals_sure = Arrivals::new(now, self.delivered);
+                if bw < AS_FAST * self.max_bw {
+                    self.empty_queue(&mut check, now, calm, bw);
+                }
+            }
+            if self.inflight <= check.inflight {
+                self.start_round();
+                check.drained = Some(now);
+                check.round = self.round_count;
+            }
+            self.delay_check = Some(check);
+            return;
+        };
+        // Packets sent before the queue was empty say nothing.
+        if sent < drained {
+            return;
+        }
+        if check.only_drain {
+            self.delay_check = None;
+            if sample > usual + Self::late_by(usual) {
+                // It was not the queue, or the path became slower at the last moment.
+                self.empty_queue(&mut check, now, calm, self.max_bw);
+                self.delay_check = Some(check);
+            }
+            return;
+        }
+        self.note_calm(sample);
+        if self.delay.calm_count < CALM_SAMPLES && self.round_count < check.round + 2 {
+            return;
+        }
+        let before = self.delay.calm.unwrap_or(self.min_rtt);
+        self.take_calm(check.fastest);
+        let calm = self.delay.calm.unwrap_or(before);
+        let longer = calm > before + Ord::max(before / 4, LATE_DELAY / 2);
+        if longer
+            && check
+                .with_more
+                .is_none_or(|with_more| calm < with_more * 3 / 4)
+            && check.inflight > self.min_pipe_cwnd
+        {
+            // The path became slower at the last moment, unless a round trip takes as long with
+            // even less in flight.
+            let arrived = (self.delivered - check.arrivals.delivered) as f64;
+            let bw = arrived / (now - check.arrivals.since).as_secs_f64();
+            self.delay.calm = Some(before);
+            check.with_more = Some(calm);
+            self.empty_queue(&mut check, now, before, bw.min(self.max_bw));
+            self.delay_check = Some(check);
+            return;
+        }
+        self.delay_check = None;
+        self.reset_short_term_model();
+        self.inflight_longterm = u64::MAX;
+        let mut cwnd = check.cwnd;
+        if longer {
+            self.min_rtt = calm;
+            self.min_rtt_stamp = Some(now);
+            self.probe_rtt_min_delay = calm;
+            self.probe_rtt_min_stamp = Some(now);
+            // The window before was one for a short path.
+            cwnd = u64::MAX;
+        }
+        self.dip = Some(Dip {
+            bw: self.dip.map_or(0.0, |dip| dip.bw).max(check.max_bw),
+            until: now + DIP_TIME,
+            // Nothing waits, so nothing speaks against asking for more at once.
+            wait: Duration::ZERO,
+        });
+        self.start_probe_bw_down(now);
+        self.bound_bw_for_model();
+        // The check held the window at half of what the path carries, or less. The pacer spreads
+        // what may go now, so nothing speaks for growing back to it step by step.
+        self.update_max_inflight();
+        self.cwnd = Ord::max(self.cwnd, Ord::min(cwnd, self.max_inflight));
+        self.update_control_parameters();
+    }
+
+    /// Kong patch: what the round trip that just ended says about the losses of the path itself.
+    /// Only the time between probes counts: the sender then stays at or below the path's rate, so
+    /// a loss is not its own doing. When it is, because the path became slower, the sender slows
+    /// down and the losses end, and with them their part in this average.
+    fn learn_path_loss(&mut self) {
+        if self.ack_phase != AckPhase::Init {
+            return;
+        }
+        let lost = self.lost.saturating_sub(self.loss_round.lost) as f64;
+        let sent = lost + self.delivered.saturating_sub(self.loss_round.delivered) as f64;
+        if sent > 0.0 {
+            let share = Ord::min((sent / self.smss as f64) as u64, PATH_LOSS_PACKETS as u64) as f64
+                / PATH_LOSS_PACKETS;
+            let loss = (lost / sent).min(MAX_PATH_LOSS);
+            self.path_loss += share * (loss - self.path_loss);
+        }
+    }
+
+    /// Kong patch: the share of losses that says too much is in flight: `LOSS_THRESH` above what
+    /// the path loses anyway.
+    fn loss_thresh(&self) -> f64 {
+        LOSS_THRESH + 2.0 * self.path_loss
+    }
+
+    /// Kong patch: whether the losses of the round trip that just ended look like congestion.
+    fn is_loss_round_congested(&self) -> bool {
+        let lost = self.lost.saturating_sub(self.loss_round.lost) as f64;
+        let sent = lost + self.delivered.saturating_sub(self.loss_round.delivered) as f64;
+        self.loss_round.runs >= CONGESTION_LOSS_RUNS && lost > sent * self.loss_thresh()
     }
 
     /// equivalent to BBRUpdateMaxBw <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.5>
     fn update_max_bw(&mut self, p: BbrPacket) {
         self.update_round(p);
+        if self.rates_since.is_some_and(|since| p.send_time < since) {
+            return;
+        }
         if let Some(rate_sample) = self.rs
             && rate_sample.delivery_rate > 0.0
             && (rate_sample.delivery_rate >= self.max_bw || !rate_sample.is_app_limited)
@@ -758,7 +1463,9 @@ impl Bbr3 {
                 math::round(rate_sample.delivery_rate) as u64,
             );
 
+            let known = self.max_bw;
             self.max_bw = self.max_bw_filter.get_max() as f64;
+            self.carries_more_than(known);
         }
     }
 
@@ -785,7 +1492,10 @@ impl Bbr3 {
             | BbrState::ProbeBw(ProbeBwSubstate::Up)
             | BbrState::Startup => {}
             _ => {
-                if self.loss_in_round {
+                // Kong patch: BBR takes one lost packet in a round trip for congestion here and
+                // lowers its rate to what that round trip delivered. On a path that loses packets
+                // by itself every round trip then takes a little off, until the next probe.
+                if self.loss_in_round && self.is_loss_round_congested() {
                     self.init_lower_bounds();
                     self.loss_lower_bounds();
                 }
@@ -992,14 +1702,30 @@ impl Bbr3 {
     fn adapt_long_term_model(&mut self) {
         if self.ack_phase == AckPhase::ProbeStarting && self.round_start {
             self.ack_phase = AckPhase::ProbeFeedback;
+            self.probe_feedback_round = self.round_count;
         }
-        if self.ack_phase == AckPhase::ProbeStopping
-            && self.round_start
-            && let BbrState::ProbeBw(_) = self.state
-            && let Some(rate_sample) = self.rs
-            && !rate_sample.is_app_limited
-        {
-            self.advance_max_bw_filter();
+        if self.ack_phase == AckPhase::ProbeStopping && self.round_start {
+            // Kong patch: the samples of a probe end once, as in Linux's
+            // `bbr_adapt_upper_bounds`. The phase used to stay at `ProbeStopping` until the next
+            // probe, so every round of the seconds in between advanced the filter: the largest
+            // rate was forgotten after two round trips instead of two probes, and the estimate
+            // sank with every round that delivered a little less. Losses in those rounds also
+            // still counted as the probe's, and lowered `inflight_longterm`.
+            self.bw_probe_samples = false;
+            self.ack_phase = AckPhase::Init;
+            // Kong patch: the path had more to give, so ask again as soon as the queue has
+            // drained instead of 2 to 3 seconds later. A transfer that left Startup too early,
+            // as jitter makes one in three, climbed for six seconds.
+            if self.max_bw >= self.probe_from_bw * PROBE_AGAIN_GROWTH {
+                self.probe_from_bw = f64::INFINITY;
+                self.bw_probe_wait = 2 * self.delay.calm.unwrap_or(self.min_rtt);
+            }
+            if let BbrState::ProbeBw(_) = self.state
+                && let Some(rate_sample) = self.rs
+                && !rate_sample.is_app_limited
+            {
+                self.advance_max_bw_filter();
+            }
         }
         if !self.is_inflight_too_high() {
             if self.inflight_longterm == u64::MAX {
@@ -1023,7 +1749,11 @@ impl Bbr3 {
 
     /// equivalent to BBRIsTimeToProbeBW <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.5.3-6>
     fn maybe_enter_probe_bw_refill(&mut self, now: Instant) -> bool {
-        if self.has_elapsed_in_phase(self.bw_probe_wait, now)
+        // Kong patch: the last probe had nothing to send, so it found nothing out. For a round
+        // trip now there has been more than the path takes, and the next one can.
+        let wanted = self.probe_was_dry && self.app_limited == 0;
+        if wanted
+            || self.has_elapsed_in_phase(self.bw_probe_wait, now)
             || self.is_reno_coexistence_probe_time()
         {
             self.start_probe_bw_refill();
@@ -1059,6 +1789,7 @@ impl Bbr3 {
 
     /// equivalent to BBRStartProbeBW_REFILL <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-4>
     fn start_probe_bw_refill(&mut self) {
+        self.probe_was_dry = false;
         self.reset_short_term_model();
         self.bw_probe_up_rounds = 0;
         self.bw_probe_up_acks = 0;
@@ -1088,13 +1819,42 @@ impl Bbr3 {
 
     /// equivalent to BBRIsTimeToGoDown <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-6>
     fn maybe_go_down(&mut self) -> bool {
-        if self.is_cwnd_limited && self.cwnd >= self.inflight_longterm {
+        // Kong patch: while the window is too small to send faster than before, the rate says
+        // nothing about the path, and the probe opens the window first. The draft compares only
+        // `C.cwnd` with the limit, which every acknowledgement raises just before the window
+        // follows, so a probe on a path that became ten times faster ended after three rounds.
+        let probing = self.bdp_multiple(self.max_bw, self.probe_bw_up_pacing_gain);
+        let opening = self.inflight_longterm < probing + self.extra_acked;
+        if self.is_cwnd_limited && (opening || self.cwnd >= self.inflight_longterm) {
             self.reset_full_bw();
             if let Some(rate_sample) = self.rs {
                 self.full_bw = rate_sample.delivery_rate;
             }
+            if opening {
+                self.probe_feedback_round = self.round_count;
+            }
         } else if self.full_bw_now {
             return true;
+        }
+        // Kong patch: a probe ends with the first round trip that shows its result, unless the
+        // rate grew. BBR waits three round trips for a growth of 25% and leaves as many quarters
+        // of a round trip in the queue, which everything else on the path then waits behind. An
+        // application that sends less than the path carries ends it too: it would stay in the
+        // probe, and send every burst a quarter faster than the path takes it.
+        if self.round_start
+            && self.ack_phase == AckPhase::ProbeFeedback
+            && self.round_count > self.probe_feedback_round
+        {
+            if self.max_bw >= self.probe_bw * PROBE_GROWTH {
+                self.probe_bw = self.max_bw;
+                // A path that is getting as fast again as it was a moment ago is followed in
+                // larger steps.
+                if let Some(depth) = self.dip_depth() {
+                    self.pacing_gain = depth.clamp(self.probe_bw_up_pacing_gain, DIP_GAIN);
+                }
+            } else {
+                return true;
+            }
         }
         false
     }
@@ -1150,8 +1910,13 @@ impl Bbr3 {
         } else {
             min_rtt_expired = true;
         }
-        if self.probe_rtt_min_delay < self.min_rtt || min_rtt_expired {
-            self.min_rtt = self.probe_rtt_min_delay;
+        // Kong patch: while what waits on the path is still being let out, a round trip shows the
+        // queue and not the path. On a line that suddenly carries a tenth that takes longer than
+        // this filter, which then took the queue for the path, and the window grew with it.
+        let drains = self.delay_check.is_some()
+            || (self.state == BbrState::ProbeRtt && self.probe_rtt_done_stamp.is_none());
+        if self.probe_rtt_min_delay < self.min_rtt || (min_rtt_expired && !drains) {
+            self.min_rtt = self.without_least(self.min_rtt, self.probe_rtt_min_delay, self.max_bw);
             self.min_rtt_stamp = self.probe_rtt_min_stamp;
         }
     }
@@ -1239,6 +2004,9 @@ impl Bbr3 {
         if let Some(rate_sample) = self.rs {
             self.full_bw = rate_sample.delivery_rate;
         }
+        self.probe_bw = self.max_bw;
+        self.probe_from_bw = self.max_bw;
+        self.probe_was_dry = self.app_limited != 0;
         self.state = BbrState::ProbeBw(ProbeBwSubstate::Up);
         self.pacing_gain = self.probe_bw_up_pacing_gain;
         self.cwnd_gain = self.probe_bw_up_cwnd_gain;
@@ -1267,7 +2035,13 @@ impl Bbr3 {
     fn handle_restart_from_idle(&mut self, now: Instant) {
         if self.inflight == 0 && self.app_limited != 0 {
             self.idle_restart = true;
+            // Kong patch: the bytes counted since the interval began start again with it, as in
+            // Linux's `bbr_cwnd_event`. The draft moves only the start, so on a path that is idle
+            // between bursts everything ever acked counted as arriving at once: the window grew
+            // by all the application sent, to megabytes on a road that needs kilobytes, and
+            // nothing kept a transfer from filling the queue in front of the path.
             self.extra_acked_interval_start = Some(now);
+            self.extra_acked_delivered = 0;
             match self.state {
                 BbrState::ProbeBw(_) => {
                     self.set_pacing_rate_with_gain(1.0);
@@ -1350,7 +2124,22 @@ impl Bbr3 {
     /// equivalent to BBRUpdateMaxInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
     fn update_max_inflight(&mut self) {
         let mut inflight_cap = self.bdp_multiple(self.max_bw, self.cwnd_gain);
-        inflight_cap += self.extra_acked;
+        // Kong patch: a radio that delays packets takes twice its shortest round trip for the
+        // usual one. A window for the shortest then holds the rate down, and with it the rate it
+        // is computed from.
+        if let Some(calm) = self.delay.calm {
+            let usual = self.max_bw * calm.as_secs_f64();
+            let share = USUAL_CWND_SHARE * self.cwnd_gain;
+            inflight_cap = Ord::max(inflight_cap, (share * usual) as u64);
+        }
+        // Kong patch: capped as in Linux. After a pause of the path, all that waited arrives at
+        // once; that says nothing about how acknowledgements usually bunch up.
+        let most = match self.delay.stopped {
+            Some(_) if self.delay.choked.is_none() => EXTRA_ACKED_MAX_STOPS,
+            _ => EXTRA_ACKED_MAX,
+        };
+        let extra_acked_cap = (self.max_bw * most.as_secs_f64()) as u64;
+        inflight_cap += Ord::min(self.extra_acked, extra_acked_cap);
         self.max_inflight = self.quantization_budget(inflight_cap);
     }
 
@@ -1422,6 +2211,9 @@ impl Bbr3 {
             _ => {}
         }
         cap = Ord::min(cap, self.inflight_shortterm);
+        if let Some(check) = self.delay_check {
+            cap = Ord::min(cap, check.inflight);
+        }
         cap = Ord::max(cap, self.min_pipe_cwnd);
         self.cwnd = Ord::min(self.cwnd, cap);
     }
@@ -1441,14 +2233,69 @@ impl Bbr3 {
 
     /// equivalent to BBRSetPacingRate <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.2-7>
     fn set_pacing_rate(&mut self) {
-        self.set_pacing_rate_with_gain(self.pacing_gain);
+        let gain = match self.delay.waits {
+            Some(waits) if self.state == BbrState::ProbeBw(ProbeBwSubstate::Cruise) => waits.gain,
+            _ if self.state == BbrState::Startup && self.is_ahead() => 1.0,
+            _ => self.pacing_gain,
+        };
+        self.set_pacing_rate_with_gain(gain);
     }
 
     /// equivalent to BBRSetPacingRateWithGain <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.2-7>
     fn set_pacing_rate_with_gain(&mut self, gain: f64) {
         let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
-            self.pacing_rate = rate;
+        self.pacing_rate = match self.full_bw_reached {
+            true => rate,
+            false => rate.max(self.start_rate()),
+        };
+    }
+
+    /// Kong patch: the least to send at until the path is full. The draft takes a millisecond for
+    /// the round trip of the first window, which leaves at once, and never sends slower than that
+    /// again. Here that holds as long as little is ahead of the path.
+    fn start_rate(&self) -> f64 {
+        let round_trip = match self.is_ahead() {
+            true => Ord::max(self.min_rtt, Duration::from_millis(1)),
+            false => Duration::from_millis(1),
+        };
+        self.startup_pacing_gain * self.initial_cwnd as f64 / round_trip.as_secs_f64()
+    }
+
+    /// Kong patch: whether what the start phase sent beyond what the path is known to carry is as
+    /// much as a relay is sure to keep. As long as each round trip brings more, that says nothing.
+    fn is_ahead(&self) -> bool {
+        !self.ahead.climbs && self.ahead.bytes >= (AHEAD * self.smss) as f64
+    }
+
+    /// Kong patch: counts what the start phase sends against what the path carries meanwhile.
+    fn count_ahead(&mut self, now: Instant, bytes: u64) {
+        if self.full_bw_reached {
+            return;
+        }
+        let was_ahead = self.is_ahead();
+        let since = self.ahead.at.replace(now).unwrap_or(now);
+        let carried = self.bw * now.saturating_duration_since(since).as_secs_f64();
+        self.ahead.bytes = (self.ahead.bytes - carried).max(0.0) + bytes as f64;
+        if self.is_ahead() != was_ahead {
+            self.set_pacing_rate();
+            self.set_send_quantum();
+        }
+    }
+
+    /// Kong patch: a path that turns out to carry more than was known did so for the last round
+    /// trip already.
+    fn carries_more_than(&mut self, known: f64) {
+        if self.max_bw > known && self.min_rtt != Duration::from_secs(u64::MAX) {
+            let more = (self.max_bw - known) * self.min_rtt.as_secs_f64();
+            self.ahead.bytes = (self.ahead.bytes - more).max(0.0);
+        }
+    }
+
+    /// Kong patch: notes at the start of a round trip whether the last one brought more.
+    fn note_climb(&mut self) {
+        if self.round_start {
+            self.ahead.climbs = self.max_bw >= FULL_BW_GROWTH * self.ahead.round_bw;
+            self.ahead.round_bw = self.max_bw;
         }
     }
 
@@ -1522,6 +2369,7 @@ impl Bbr3 {
             .is_some_and(|(s, pn)| s == space && packet_number == pn.saturating_add(1));
         if !continues_range {
             self.loss_events_in_round = self.loss_events_in_round.saturating_add(1);
+            self.loss_round.runs += 1;
         }
         self.last_lost_packet = Some((space, packet_number));
     }
@@ -1538,7 +2386,9 @@ impl Bbr3 {
     /// equivalent to IsInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-1>
     fn is_inflight_too_high(&self) -> bool {
         if let Some(rate_sample) = self.rs {
-            return rate_sample.lost as f64 > rate_sample.tx_in_flight as f64 * LOSS_THRESH;
+            // Kong patch: in a small window one lost run is more than `LOSS_THRESH` of it.
+            return Ord::max(self.loss_round.runs, self.loss_runs_before) >= CONGESTION_LOSS_RUNS
+                && rate_sample.lost as f64 > rate_sample.tx_in_flight as f64 * self.loss_thresh();
         }
         false
     }
@@ -1551,7 +2401,8 @@ impl Bbr3 {
         };
         let inflight_prev = rate_sample.tx_in_flight.saturating_sub(packet_size) as f64;
         let lost_prev = rate_sample.lost.saturating_sub(packet_size) as f64;
-        let lost_prefix = (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
+        let thresh = self.loss_thresh();
+        let lost_prefix = (thresh * inflight_prev - lost_prev) / (1.0 - thresh);
         (inflight_prev + lost_prefix) as u64
     }
 
@@ -1583,15 +2434,42 @@ impl Bbr3 {
         self.inflight_shortterm = u64::MAX;
     }
 
+    /// Kong patch: how much more than now the path carried before it became slower, if it may do so
+    /// again.
+    fn dip_depth(&self) -> Option<f64> {
+        let dip = self.dip?;
+        (self.max_bw < AS_FAST * dip.bw).then(|| dip.bw / self.max_bw.max(1.0))
+    }
+
+    /// Kong patch: a path that became slower a moment ago is asked for more sooner than others, and
+    /// half as often each time.
+    fn wait_out_dip(&mut self, now: Instant) {
+        if self.dip.is_some_and(|dip| now >= dip.until) || self.dip_depth().is_none() {
+            self.dip = None;
+        }
+        let calm = self.delay.calm.unwrap_or(self.min_rtt);
+        if let Some(dip) = &mut self.dip {
+            self.bw_probe_wait = Ord::min(self.bw_probe_wait, dip.wait);
+            dip.wait = Ord::max(4 * calm, DIP_WAIT);
+        }
+    }
+
     /// equivalent to BBRStartProbeBW_DOWN <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-4>
     fn start_probe_bw_down(&mut self, now: Instant) {
+        if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
+            self.probe_was_dry |= self.app_limited != 0;
+        }
         self.reset_congestion_signals();
         self.probe_up_cnt = u64::MAX;
         self.pick_probe_wait();
+        self.wait_out_dip(now);
         self.cycle_stamp = Some(now);
         self.ack_phase = AckPhase::ProbeStopping;
         self.start_round();
-        self.pacing_gain = self.probe_bw_down_pacing_gain;
+        self.pacing_gain = match self.dip {
+            Some(_) => DIP_DOWN_GAIN,
+            None => self.probe_bw_down_pacing_gain,
+        };
         self.cwnd_gain = self.default_cwnd_gain;
         self.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
     }
@@ -1629,6 +2507,7 @@ impl Bbr3 {
         }
         let added_bytes = bytes as u64;
         self.inflight += added_bytes;
+        self.count_ahead(now, added_bytes);
         self.packets[space as usize].push_back(BbrPacket {
             delivered: self.delivered,
             delivered_time: self.delivered_time.unwrap_or(now),
@@ -1978,6 +2857,10 @@ impl Controller for Bbr3 {
         );
     }
 
+    fn on_rtt_sample(&mut self, now: Instant, sent: Instant, rtt: Duration) {
+        self.watch_delay(now, sent, rtt);
+    }
+
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
         Self::on_packet_lost(self, lost_bytes, pn, SpaceKind::Data, now);
     }
@@ -2028,6 +2911,13 @@ impl Bbr3Config {
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
         self.initial_window = value;
+        self
+    }
+
+    /// Fixes the times it probes at, so that a simulation can be repeated.
+    #[cfg(test)]
+    pub(crate) fn probe_rng_seed(&mut self, seed: [u8; 16]) -> &mut Self {
+        self.probe_rng_seed = Some(seed);
         self
     }
 }
@@ -2782,13 +3672,11 @@ mod test {
     /// forms. `inflight_longterm`/`cwnd` grow to fully utilize that queue with no
     /// loss, but the measured delivery rate is pinned at `BW` and plateaus.
     ///
-    /// Asserts that once the delivery rate grows by <25% for 3 consecutive rounds
-    /// (`check_full_bw_reached` drives `full_bw_count` to `MAX_FULL_BW_COUNT` and
-    /// sets `full_bw_now`), `BBRIsTimeToGoDown()` (`maybe_go_down`) fires and the
-    /// flow transitions PROBE_UP -> PROBE_DOWN. On the deciding round-start ack
-    /// `is_cwnd_limited` has just been cleared by `start_round`, so the "keep
-    /// probing" branch of `maybe_go_down` is skipped and the plateau drives the
-    /// exit.
+    /// Asserts that `BBRIsTimeToGoDown()` (`maybe_go_down`) then ends the probe and the
+    /// flow transitions PROBE_UP -> PROBE_DOWN. The draft waits until the delivery rate
+    /// grew by <25% for 3 consecutive rounds (`full_bw_now`). Kong patch: the first round
+    /// trip that shows what the probe brought decides (`PROBE_GROWTH`), so the queue the
+    /// probe built stays one round trip instead of three.
     #[test]
     fn probe_bw_exits_probe_up_to_probe_down_on_bandwidth_plateau() {
         /// packet size in bytes
@@ -2834,13 +3722,12 @@ mod test {
         let (state, full_bw_count, full_bw_now) =
             go_down_transition.expect("BBR never left PROBE_UP");
 
-        // Plateau drove the exit: 3 consecutive rounds with <25% delivery-rate
-        // growth set full_bw_now, and BBRIsTimeToGoDown() moved to PROBE_DOWN.
-        assert_eq!(
-            full_bw_count, MAX_FULL_BW_COUNT,
-            "full_bw_count should reach MAX_FULL_BW_COUNT on the plateau"
+        // Plateau drove the exit. Kong patch: one round trip of results without growth is enough;
+        // the draft waits for 3 consecutive rounds with <25% growth (full_bw_now).
+        assert!(
+            !full_bw_now && full_bw_count < MAX_FULL_BW_COUNT,
+            "the probe should end before the draft's plateau rule, full_bw_count {full_bw_count}"
         );
-        assert!(full_bw_now, "full_bw_now should be set on the plateau");
         assert_eq!(
             state,
             BbrState::ProbeBw(ProbeBwSubstate::Down),
@@ -2963,7 +3850,9 @@ mod test {
                 let ack_ns = finish + RET_NS;
                 // Only drop packets once app-limited (phase 2); phase 1 is loss
                 // free so the flow reaches PROBE_UP exactly as in A.5.
-                let lost = app_limited_phase && pn % LOSS_PERIOD == LOSS_PERIOD - 1;
+                // Kong patch: they begin with the probe. Losses from before it belong to the
+                // path (`path_loss`) and do not end the probe.
+                let lost = reached_probe_up && pn % LOSS_PERIOD == LOSS_PERIOD - 1;
 
                 bbr.on_packet_sent(at(send_ns), MSS as u16, pn, SpaceKind::Data);
                 inflight += MSS;
@@ -4267,6 +5156,21 @@ mod test {
         );
     }
 
+    /// Kong patch: a probe that began with nothing to send found nothing out, even if a transfer
+    /// began before it ended.
+    #[test]
+    fn a_probe_that_began_dry_is_repeated() {
+        let now = Instant::now();
+        for (at_start, at_end, dry) in [(0, 0, false), (1, 0, true), (0, 1, true), (1, 1, true)] {
+            let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+            bbr.app_limited = at_start;
+            bbr.start_probe_bw_up();
+            bbr.app_limited = at_end;
+            bbr.start_probe_bw_down(now);
+            assert_eq!(bbr.probe_was_dry, dry);
+        }
+    }
+
     /// A.13: Achieving expected cruise bandwidth on a link with ACK aggregation.
     /// equivalent to BBRUpdateACKAggregation / BBRUpdateMaxInflight:
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.9>
@@ -4330,6 +5234,9 @@ mod test {
         // Drive the production default configuration.
         let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), MSS as u16);
         assert_eq!(bbr.state, BbrState::Startup);
+        // Kong patch: without the probe that follows Startup at once, so that the first cruise
+        // is a full one.
+        bbr.probe_from_bw = f64::INFINITY;
 
         let base = Instant::now();
         let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
@@ -5016,10 +5923,11 @@ mod test {
                 let event_ns = finish + RET_NS;
 
                 // Low-rate loss to seed a finite inflight_longterm: drop 1-in-LOSS_PERIOD only
-                // while in PROBE_BW and inflight_longterm is still unset. A drop taken in PROBE_UP
+                // while in PROBE_UP and inflight_longterm is still unset. A drop taken in PROBE_UP
                 // runs handle_inflight_too_high, which sets inflight_longterm and stops the loss.
+                // Kong patch: losses between probes belong to the path (`path_loss`).
                 let lost = loss_active
-                    && matches!(bbr.state, BbrState::ProbeBw(_))
+                    && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up)
                     && pn % LOSS_PERIOD == LOSS_PERIOD - 1;
 
                 bbr.on_packet_sent(at(send_ns), MSS as u16, pn, SpaceKind::Data);
@@ -5763,8 +6671,11 @@ mod test {
                 // until the accumulated loss trips is_inflight_too_high and the flow leaves
                 // PROBE_UP; these declarations are spurious: the packets were only
                 // reordered.
-                let reordering =
-                    pre.is_some() && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up);
+                // Kong patch: every second packet, since one run of losses is not congestion
+                // (`CONGESTION_LOSS_RUNS`).
+                let reordering = pre.is_some()
+                    && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up)
+                    && p.pn % 2 == 0;
                 if reordering {
                     bbr.on_packet_lost(MSS as u16, p.pn, SpaceKind::Data, at(now_ns));
 
@@ -6045,8 +6956,11 @@ mod test {
                 // Recovery). Keep declaring until the accumulated loss trips
                 // is_inflight_too_high and the flow leaves PROBE_UP; these declarations are
                 // spurious: the tail was only delayed by reordering, not lost.
-                let rto_timeout =
-                    pre.is_some() && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up);
+                // Kong patch: every fourth packet still arrives, since one run of losses is not
+                // congestion (`CONGESTION_LOSS_RUNS`).
+                let rto_timeout = pre.is_some()
+                    && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up)
+                    && p.pn % 4 != 0;
                 if rto_timeout {
                     bbr.on_packet_lost(MSS as u16, p.pn, SpaceKind::Data, at(now_ns));
 
@@ -6585,7 +7499,9 @@ mod test {
             } else if let Some(p) = flight.pop_front() {
                 now_ns = now_ns.max(p.ack_ns);
                 inflight -= MSS;
-                if dropping {
+                // Kong patch: every second packet, since one run of losses is not congestion
+                // (`CONGESTION_LOSS_RUNS`).
+                if dropping && p.pn % 2 == 0 {
                     // The PROBE_UP -> PROBE_DOWN transition happens inside on_packet_lost (via
                     // handle_inflight_too_high), never on an ack, so any Up->Down move here is
                     // attributable to this loss. inflight_longterm is only touched by the tripping
@@ -7005,6 +7921,38 @@ mod test {
         );
     }
 
+    /// Kong patch: the filter behind `max_bw` keeps the results of the last two probes. It used to
+    /// move on with every round trip between them, so the largest rate was forgotten after two
+    /// round trips and the estimate sank with every one that delivered a little less.
+    #[test]
+    fn max_bw_filter_moves_on_once_per_probe() {
+        const BW: f64 = 1_250_000.0;
+        let mut sim = Sim::new(Bbr3Config::default(), 1200, BW, 40_000_000);
+        let (mut probes, mut rests, mut last) = (0, 0, sim.bbr.state);
+        sim.run(
+            1_000_000,
+            |_| ControlFlow::Continue(()),
+            |bbr, _now_ns, _inflight, _pn| {
+                if bbr.state != last {
+                    last = bbr.state;
+                    probes += u64::from(last == BbrState::ProbeBw(ProbeBwSubstate::Up));
+                    rests += u64::from(last == BbrState::ProbeRtt);
+                }
+                match probes {
+                    8 => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            },
+        );
+        // Leaving Startup and ProbeRTT count like a probe, as in Linux.
+        assert!(
+            sim.bbr.cycle_count <= probes + rests + 1,
+            "{} steps of the filter in {probes} probes and {rests} rests",
+            sim.bbr.cycle_count
+        );
+        assert!(sim.bbr.max_bw > 0.97 * BW, "{}", sim.bbr.max_bw);
+    }
+
     /// Kong patch: a path that carried traffic and then only carries a
     /// keepalive a second keeps its bandwidth estimate. Every keepalive is
     /// application-limited, so none of their tiny delivery rates may replace
@@ -7016,7 +7964,7 @@ mod test {
         /// 10 Mbit/s in bytes/sec
         const BW: f64 = 1_250_000.0;
         const RTT_NS: u64 = 40_000_000;
-        let btl_service_ns = (MSS as f64 / BW * 1e9).round() as u64;
+        let btl_service_ns = math::round(MSS as f64 / BW * 1e9) as u64;
         let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), MSS as u16);
         let base = Instant::now();
         let at = |off_ns: u64| base + Duration::from_nanos(off_ns);
@@ -7038,7 +7986,15 @@ mod test {
                 now_ns = now_ns.max(ack);
                 inflight -= MSS;
                 rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - sent));
-                bbr.on_ack(at(now_ns), at(sent), MSS, p, SpaceKind::Data, false, &rtt_est);
+                bbr.on_ack(
+                    at(now_ns),
+                    at(sent),
+                    MSS,
+                    p,
+                    SpaceKind::Data,
+                    false,
+                    &rtt_est,
+                );
                 bbr.on_end_acks(at(now_ns), inflight, false, Some(p), SpaceKind::Data);
             } else {
                 now_ns += btl_service_ns;
@@ -7048,11 +8004,22 @@ mod test {
             now_ns = now_ns.max(ack);
             inflight -= MSS;
             rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - sent));
-            bbr.on_ack(at(now_ns), at(sent), MSS, p, SpaceKind::Data, true, &rtt_est);
+            bbr.on_ack(
+                at(now_ns),
+                at(sent),
+                MSS,
+                p,
+                SpaceKind::Data,
+                true,
+                &rtt_est,
+            );
             bbr.on_end_acks(at(now_ns), inflight, true, Some(p), SpaceKind::Data);
         }
         let measured = bbr.max_bw;
-        assert!(measured > 0.8 * BW, "the transfer measured {measured} bytes/s of {BW}");
+        assert!(
+            measured > 0.8 * BW,
+            "the transfer measured {measured} bytes/s of {BW}"
+        );
 
         // A minute of one keepalive a second; the path has nothing else to send.
         for _ in 0..60 {
@@ -7061,7 +8028,15 @@ mod test {
             let sent = now_ns;
             now_ns += RTT_NS;
             rtt_est.update(Duration::ZERO, Duration::from_nanos(RTT_NS));
-            bbr.on_ack(at(now_ns), at(sent), 40, pn, SpaceKind::Data, true, &rtt_est);
+            bbr.on_ack(
+                at(now_ns),
+                at(sent),
+                40,
+                pn,
+                SpaceKind::Data,
+                true,
+                &rtt_est,
+            );
             bbr.on_end_acks(at(now_ns), 0, true, Some(pn), SpaceKind::Data);
             pn += 1;
         }

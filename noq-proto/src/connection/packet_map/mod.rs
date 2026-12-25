@@ -234,6 +234,29 @@ impl<T> PacketMap<T> {
             .flat_map(|span| span.values.iter_mut())
     }
 
+    /// Kong patch: iterates over the entries from packet number `start` on, in ascending order.
+    pub(super) fn iter_from_mut(&mut self, start: u64) -> impl Iterator<Item = (u64, &mut T)> + '_ {
+        // The run holding `start` may be keyed below it.
+        let first = self
+            .runs
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&key, _)| key);
+        self.runs
+            .range_mut(first..)
+            .map(|(_, span)| span)
+            .chain(self.last.iter_mut())
+            .flat_map(move |span| {
+                let first_pn = span.start;
+                let below = usize::try_from(start.saturating_sub(first_pn)).unwrap_or(usize::MAX);
+                span.values
+                    .iter_mut()
+                    .enumerate()
+                    .skip(below)
+                    .map(move |(offset, value)| (first_pn + offset as u64, value))
+            })
+    }
+
     /// Turns the map into an iterator over all values in ascending order of their packet numbers.
     pub(super) fn into_values(self) -> impl Iterator<Item = T> {
         self.runs

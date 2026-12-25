@@ -23,6 +23,59 @@ use crate::{
 #[cfg(feature = "qlog")]
 use qlog::events::quic::RecoveryMetricsUpdated;
 
+/// Kong patch: on a path that loses packets the end of every message goes twice, so that a lost
+/// packet does not cost a small request a round trip and more.
+///
+/// A sender learns of a loss from the acknowledgements of later packets, or else from a timeout. A
+/// small message has no later packets, so its loss was made good after the timeout only.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SayAgain {
+    /// When the path last lost a packet.
+    lost_at: Option<Instant>,
+    /// The first packet whose message has yet to go a second time.
+    pub(super) from: Option<u64>,
+    /// How many bytes could go a second time, and when that was reckoned.
+    allowed: Option<(u64, Instant)>,
+}
+
+impl SayAgain {
+    /// How long after the first time. Losses come in runs of a few milliseconds.
+    pub(super) const AFTER: Duration = Duration::from_millis(20);
+    /// How much of the end of a stream's data counts as the end of its message.
+    pub(super) const TAIL: u64 = 4 * 1200;
+    /// How long after a loss a path counts as one that loses packets.
+    const LOSSY_FOR: Duration = Duration::from_secs(300);
+    /// The part of the path's rate that what goes twice may take, and the most of it at once.
+    const SHARE: f64 = 1.0 / 16.0;
+    const MOST: u64 = 2 * Self::TAIL;
+
+    /// Notes that the path lost packets.
+    pub(super) fn on_loss(&mut self, now: Instant) {
+        self.lost_at = Some(now);
+    }
+
+    /// Whether messages go twice now.
+    pub(super) fn needed(&self, now: Instant) -> bool {
+        self.lost_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::LOSSY_FOR)
+    }
+
+    /// Returns how many bytes may go a second time now, on a path of so many bytes a second.
+    pub(super) fn allowance(&self, now: Instant, bytes_per_second: f64) -> u64 {
+        let Some((left, at)) = self.allowed else {
+            return Self::MOST;
+        };
+        let since = now.saturating_duration_since(at).as_secs_f64();
+        let earned = bytes_per_second * Self::SHARE * since;
+        left.saturating_add(earned as u64).min(Self::MOST)
+    }
+
+    /// Notes how many bytes are left of the allowance.
+    pub(super) fn leave(&mut self, now: Instant, left: u64) {
+        self.allowed = Some((left, now));
+    }
+}
+
 /// Id representing different paths when using multipath extension
 #[cfg_attr(test, derive(test_strategy::Arbitrary))]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default)]
@@ -256,6 +309,10 @@ pub(super) struct PathData {
     ///
     /// [`LossDetection`]: super::timer::PathTimer::LossDetection
     pub(super) pto_count: u32,
+    /// When the last tail-loss probe was due.
+    pub(super) probed_at: Option<Instant>,
+    /// Kong patch: what goes twice over this path.
+    pub(super) say_again: SayAgain,
     /// Whether the peer sent data over a backup path since this path last received
     /// anything: it no longer trusts this one. See
     /// [`Connection::spare_for_silent_paths`](super::Connection::spare_for_silent_paths).
@@ -361,6 +418,8 @@ impl PathData {
             status: Default::default(),
             first_packet: None,
             pto_count: 0,
+            probed_at: None,
+            say_again: SayAgain::default(),
             peer_left: false,
             heard: false,
             idle_timeout: config.default_path_max_idle_timeout,
@@ -411,6 +470,8 @@ impl PathData {
             status: prev.status.clone(),
             first_packet: None,
             pto_count: 0,
+            probed_at: None,
+            say_again: SayAgain::default(),
             peer_left: false,
             heard: false,
             idle_timeout: prev.idle_timeout,
@@ -462,6 +523,14 @@ impl PathData {
         };
         debug_assert_eq!(network_path, self.network_path);
         self.unconfirmed_challenges.insert(token, info);
+    }
+
+    /// Kong patch: how many bytes a second the path carries, as far as is known.
+    pub(super) fn bytes_per_second(&self) -> f64 {
+        match self.congestion.metrics().bandwidth_estimate {
+            Some(bits) => bits as f64 / 8.0,
+            None => self.congestion.window() as f64 / self.rtt.get().as_secs_f64().max(1e-3),
+        }
     }
 
     /// Remove `packet` with number `pn` from this path's congestion control counters, or return
@@ -869,11 +938,10 @@ impl RttEstimator {
         self.min = cmp::min(self.min, self.latest);
         // Based on RFC6298.
         if let Some(smoothed) = self.smoothed {
-            let adjusted_rtt = if self.min + ack_delay <= self.latest {
-                self.latest - ack_delay
-            } else {
-                self.latest
-            };
+            // Kong patch: a sample that falls short of `min` once the peer's delay is taken off is
+            // `min`. Keeping the whole delay instead turned a steady 1 ms road into a 25 ms one
+            // whenever a small packet beat the smallest sample by a microsecond.
+            let adjusted_rtt = cmp::max(self.latest.saturating_sub(ack_delay), self.min);
             let var_sample = smoothed.abs_diff(adjusted_rtt);
             self.var = (3 * self.var + var_sample) / 4;
             self.smoothed = Some((7 * smoothed + adjusted_rtt) / 8);
@@ -1242,5 +1310,21 @@ mod tests {
 
         // outside range saturates
         assert_eq!(PathId::MAX.saturating_add(1u8), PathId::MAX)
+    }
+
+    /// Kong patch: on a road of 0.7 ms, acknowledgements the peer holds back for 25 ms. A sample
+    /// 10 us below the smallest one used to count with the whole 25 ms.
+    #[test]
+    fn rtt_leaves_out_the_peers_ack_delay() {
+        let us = Duration::from_micros;
+        let mut rtt = RttEstimator::new(us(100_000));
+        rtt.update(Duration::ZERO, us(700));
+        for _ in 0..50 {
+            rtt.update(us(25_000), us(25_690));
+        }
+        assert!(rtt.get() < us(1_000), "{:?}", rtt.get());
+        // What the peer did not report stays in.
+        rtt.update(us(1_000), us(9_000));
+        assert_eq!(rtt.sample(), us(8_000));
     }
 }

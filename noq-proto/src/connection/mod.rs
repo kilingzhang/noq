@@ -84,7 +84,7 @@ mod paths;
 pub use paths::{
     ClosedPath, PathAbandonReason, PathEvent, PathId, PathStatus, RttEstimator, SetPathStatusError,
 };
-use paths::{PathData, PathState};
+use paths::{PathData, PathState, SayAgain};
 
 pub(crate) mod qlog;
 pub(crate) mod send_buffer;
@@ -312,6 +312,8 @@ pub struct Connection {
     /// [`Connection::local_cid_state`] since some of this has to be kept around for some
     /// time after a path is abandoned.
     abandoned_paths: AbandonedPaths,
+    /// Kong patch: the path for data when [`Self::bring_along`] last looked at the others.
+    data_path: Option<PathId>,
 
     /// State for n0's (<https://n0.computer>) nat traversal protocol.
     n0_nat_traversal: n0_nat_traversal::State,
@@ -444,6 +446,7 @@ impl Connection {
             remote_max_path_id: PathId::ZERO,
             max_path_id_with_cids: PathId::ZERO,
             abandoned_paths: Default::default(),
+            data_path: None,
 
             n0_nat_traversal: Default::default(),
             qlog,
@@ -762,6 +765,8 @@ impl Connection {
                 // However, any outstanding data that should be sent before PATH_ABANDON, should
                 // still respect pacing.
                 PathTimer::Pacing => true,
+                // Whatever this path still loses goes over another one.
+                PathTimer::SayAgain => false,
             };
 
             if !keep_timer {
@@ -898,6 +903,7 @@ impl Connection {
                     .pending
                     .path_status
                     .insert(path_id);
+                self.data_path = None;
                 prev
             }
             None => path.local_status(),
@@ -1154,6 +1160,15 @@ impl Connection {
                 && self.peer_supports_ack_frequency();
         }
 
+        if !connection_close_pending {
+            let data_path = self.path_for_data();
+            let bound = mem::take(&mut self.streams.bound_elsewhere);
+            if bound || data_path != self.data_path {
+                self.data_path = data_path;
+                self.bring_along(now);
+            }
+        }
+
         let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
         while let Some(path_id) = next_path_id {
             if !connection_close_pending
@@ -1273,11 +1288,6 @@ impl Connection {
                 (None, PathStatus::Available) => true,
                 (None, PathStatus::Backup) => !have_validated_status_available_space,
             };
-        let may_ack = can_send_data
-            && (status_allows_data
-                || self.spaces[SpaceId::Data]
-                    .path_space(path_id)
-                    .is_some_and(|pns| pns.ack_here));
 
         // CONNECTION_CLOSE is allowed to be sent on a non-validated
         // path. Particularly during the handshake we want to send it before the
@@ -1302,10 +1312,19 @@ impl Connection {
             is_abandoned,
             can_send_data,
             status_allows_data,
-            may_ack,
             may_send_close,
             may_self_abandon,
         }
+    }
+
+    /// Whether acknowledgements may be sent on this path: on the one for data, and once more on
+    /// one the peer turned to (see [`Self::on_stream_data_over`]).
+    fn may_ack(&self, path_id: PathId, scheduling_info: &PathSchedulingInfo) -> bool {
+        scheduling_info.can_send_data
+            && (scheduling_info.status_allows_data
+                || self.spaces[SpaceId::Data]
+                    .path_space(path_id)
+                    .is_some_and(|pns| pns.ack_here))
     }
 
     /// The backup path that carries the data while every available path is silent.
@@ -1320,21 +1339,17 @@ impl Connection {
     /// last timeout counts as an answer.
     ///
     /// After a single timeout that is only worth it when the backup path answers sooner than the
-    /// next probe would.
+    /// next probe would. What counts is by when its answers are there, late ones included: a relay
+    /// that loses packets on its TCP connection answers quickly most of the time and seconds late
+    /// under traffic.
     fn spare_for_silent_paths(&self) -> Option<PathId> {
-        let usable = |status| {
-            self.paths.iter().filter(move |(path_id, path)| {
-                path.data.validated
-                    && path.data.local_status() == status
-                    && self.remote_cids.contains_key(path_id)
-                    && !self.abandoned_paths.contains(path_id)
-            })
-        };
-        let (path_id, silent) = usable(PathStatus::Available)
+        let (path_id, silent) = self
+            .usable_paths(PathStatus::Available)
             .map(|(path_id, path)| (*path_id, path.data.silence()))
             .min_by_key(|(_, silence)| *silence)
             .filter(|(_, silence)| *silence > 0)?;
-        let (spare, path) = usable(PathStatus::Backup)
+        let (spare, path) = self
+            .usable_paths(PathStatus::Backup)
             .map(|(path_id, path)| {
                 let unheard = if path.data.heard {
                     0
@@ -1344,9 +1359,73 @@ impl Connection {
                 (path_id, path, unheard)
             })
             .filter(|(_, _, unheard)| *unheard < silent)
-            .min_by_key(|(_, path, unheard)| (*unheard, path.data.silence(), path.data.rtt.get()))
+            .min_by_key(|(_, path, unheard)| {
+                (*unheard, path.data.silence(), path.data.rtt.pto_base())
+            })
             .map(|(path_id, path, _)| (path_id, path))?;
-        (silent > 1 || path.data.rtt.get() <= self.pto(SpaceKind::Data, path_id)).then_some(*spare)
+        (silent > 1 || path.data.rtt.pto_base() <= self.pto(SpaceKind::Data, path_id))
+            .then_some(*spare)
+    }
+
+    /// The available path that answers, if there is one: it carries the data.
+    fn path_for_data(&self) -> Option<PathId> {
+        self.usable_paths(PathStatus::Available)
+            .filter(|(_, path)| path.data.silence() == 0)
+            .min_by_key(|(_, path)| path.data.rtt.pto_base())
+            .map(|(path_id, _)| *path_id)
+    }
+
+    /// The paths of this status that data could be sent on.
+    fn usable_paths(&self, status: PathStatus) -> impl Iterator<Item = (&PathId, &PathState)> {
+        self.paths.iter().filter(move |(path_id, path)| {
+            path.data.validated
+                && path.data.local_status() == status
+                && self.remote_cids.contains_key(path_id)
+                && !self.abandoned_paths.contains(path_id)
+        })
+    }
+
+    /// Kong patch: sends data that waits on a path its stream has left again on the one it takes
+    /// now.
+    ///
+    /// The data leaves a path when the application chooses another one for the connection or binds
+    /// the stream to one, and a backup path when an available one answers again. What was under
+    /// way there arrives when that path delivers it, and a crowded relay takes many seconds for a
+    /// single window. A packet has waited long enough once a copy on the new path would have been
+    /// answered. On a path that is simply that long it gets the path's own shortest round trip,
+    /// and a little more.
+    fn bring_along(&mut self, now: Instant) {
+        let data_path = self.path_for_data();
+        let answered_within: FxHashMap<PathId, Duration> = self
+            .paths
+            .keys()
+            .filter(|path_id| !self.abandoned_paths.contains(path_id))
+            .map(|path_id| (*path_id, self.pto(SpaceKind::Data, *path_id)))
+            .collect();
+        let mut next: Option<Instant> = None;
+        for (path_id, path) in &self.paths {
+            let carries_data = path.data.local_status() == PathStatus::Available
+                && !self.abandoned_paths.contains(path_id);
+            let patience = |affinity| {
+                let takes = match affinity {
+                    StreamAffinity::Any => data_path.filter(|_| !carries_data)?,
+                    StreamAffinity::Sticky(takes) => takes,
+                    StreamAffinity::Block => return None,
+                };
+                let answered_within = answered_within.get(&takes).filter(|_| takes != *path_id)?;
+                Some(cmp::max(*answered_within, path.data.rtt.min() * 9 / 8))
+            };
+            let streams = &mut self.streams;
+            let space = &mut self.spaces[SpaceId::Data];
+            let left = space.requeue_path(*path_id, now, u64::MAX, streams, patience);
+            next = next.into_iter().chain(left).min();
+        }
+        let timer = Timer::Conn(ConnTimer::BringAlong);
+        let qlog = self.qlog.with_time(now);
+        match next {
+            Some(at) => self.timers.set(timer, at, qlog),
+            None => self.timers.stop(timer, qlog),
+        }
     }
 
     fn build_transmit(&mut self, path_id: PathId, transmit: TransmitBuf<'_>) -> Transmit {
@@ -1624,7 +1703,7 @@ impl Connection {
                     // We always send a loss probe or space-specific probing if the path is
                     // not abandoned.
                     true
-                } else if scheduling_info.may_ack && can_send.acks {
+                } else if can_send.acks && self.may_ack(path_id, scheduling_info) {
                     // Usually the best path for data, which the peer hears best.
                     true
                 } else if scheduling_info.can_send_data && can_send.space_specific {
@@ -1662,13 +1741,22 @@ impl Connection {
                 };
             }
 
+            let mut acks_only = false;
+
             // We want to send on this space, check congestion control if we can. But only
             // if we will need to start a new datagram. If we are coalescing into an already
             // started datagram we do not need to check congestion control again.
             if transmit.datagram_remaining_mut() == 0 {
                 let path_blocked =
                     self.path_congestion_check(space_id, path_id, transmit, &can_send, now);
-                if path_blocked != PathBlocked::No {
+                // Kong patch: packets of only acknowledgements are not subject to the congestion
+                // window (RFC 9002 § 7).
+                acks_only = path_blocked == PathBlocked::Congestion
+                    && last_packet_number.is_none()
+                    && can_send.acks
+                    && !scheduling_info.is_abandoned
+                    && self.may_ack(path_id, scheduling_info);
+                if path_blocked != PathBlocked::No && !acks_only {
                     // Previous iterations of this loop may have built packets already.
                     return match last_packet_number {
                         Some(pn) => PollPathSpaceStatus::WrotePacket {
@@ -1858,7 +1946,14 @@ impl Connection {
                 };
             }
 
-            self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
+            self.populate_packet(
+                now,
+                space_id,
+                path_id,
+                scheduling_info,
+                acks_only,
+                &mut builder,
+            );
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -1869,6 +1964,7 @@ impl Connection {
             debug_assert!(
                 !(builder.sent_frames().is_ack_only(&self.streams)
                     && !can_send.acks
+                    && !acks_only
                     && (can_send.other || can_send.space_specific)
                     && builder.buf.segment_size()
                         == self.path_data(path_id).current_mtu() as usize
@@ -1879,13 +1975,24 @@ impl Connection {
                 pad_datagram |= PadDatagram::ToMinMtu;
             }
 
-            for path_id in builder.sent_frames().largest_acked.keys() {
+            // Kong patch: what a path the peer turned to carries is one more copy. The path for
+            // data still sends its own: that may be the way that works.
+            let acked: Vec<PathId> = match scheduling_info.status_allows_data {
+                true => builder
+                    .sent_frames()
+                    .largest_acked
+                    .keys()
+                    .copied()
+                    .collect(),
+                false => Vec::new(),
+            };
+            for path_id in acked {
                 self.spaces[space_id]
-                    .for_path(*path_id)
+                    .for_path(path_id)
                     .pending_acks
                     .acks_sent();
                 self.timers.stop(
-                    Timer::PerPath(*path_id, PathTimer::MaxAckDelay),
+                    Timer::PerPath(path_id, PathTimer::MaxAckDelay),
                     self.qlog.with_time(now),
                 );
             }
@@ -2648,6 +2755,7 @@ impl Connection {
                             self.state.move_to_closed(err);
                         }
                     }
+                    ConnTimer::BringAlong => self.bring_along(now),
                     ConnTimer::NatTraversalProbeRetry => {
                         self.n0_nat_traversal.queue_retries(self.is_ipv6());
                         if let Some(delay) =
@@ -2715,6 +2823,7 @@ impl Connection {
                             );
                         }
                         PathTimer::Pacing => {}
+                        PathTimer::SayAgain => self.say_again(now, path_id),
                         PathTimer::MaxAckDelay => {
                             // This timer is only armed in the Data space
                             self.spaces[SpaceId::Data]
@@ -3176,16 +3285,18 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(
-                self.spaces[space]
-                    .for_path(path)
-                    .largest_acked_packet_send_time,
-            );
+            let sent = self.spaces[space]
+                .for_path(path)
+                .largest_acked_packet_send_time;
+            let rtt = now.saturating_duration_since(sent);
 
             let next_pn = self.spaces[space].for_path(path).next_packet_number;
             let path_data = self.path_data_mut(path);
             // TODO(@divma): should be a method of path, should be contained in a single place
             path_data.rtt.update(ack_delay, rtt);
+            path_data
+                .congestion
+                .on_rtt_sample(now, sent, path_data.rtt.sample());
             if path_data.first_packet_after_rtt_sample.is_none() {
                 path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
             }
@@ -3336,7 +3447,8 @@ impl Connection {
             }
         }
 
-        for frame in info.stream_frames {
+        let copied = info.copied_frames.into_iter().flat_map(|frames| *frames);
+        for frame in info.stream_frames.into_iter().chain(copied) {
             self.streams.received_ack_of(frame);
         }
     }
@@ -3408,30 +3520,98 @@ impl Connection {
         pns.unanswered_since = None;
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
+        path_data.probed_at = Some(now);
         path_data.heard = false;
-        let first = path_data.pto_count == 1;
+        let early = path_data.pto_count <= 2;
 
-        // Another path carries the data now: it takes along what this one still owes. A single
-        // timeout may come from one lost packet, so a large transfer hands over only its start.
+        // Another path carries the data now: it takes along what this one still owes. The first
+        // timeouts may come from one lost packet or a short pause, so a large transfer hands over
+        // only its start.
         if space == SpaceId::Data && !self.scheduling_info(path_id).status_allows_data {
-            let per_stream = if first { FIRST_HANDOVER } else { u64::MAX };
-            self.spaces[space].requeue_path(path_id, per_stream, &mut self.streams);
+            let per_stream = if early { FIRST_HANDOVER } else { u64::MAX };
+            // What is bound to a path is not for the other one.
+            let patience = |affinity| (affinity == StreamAffinity::Any).then_some(Duration::ZERO);
+            let streams = &mut self.streams;
+            self.spaces[space].requeue_path(path_id, now, per_stream, streams, patience);
         }
         self.set_loss_detection_timer(now, path_id);
     }
 
+    /// Kong patch: has the end of a message go a second time if the path loses packets. It was just
+    /// sent in packet `number`.
+    fn say_again_later(&mut self, now: Instant, path_id: PathId, number: u64) {
+        let say_again = &mut self.path_data_mut(path_id).say_again;
+        if say_again.from.is_some() || !say_again.needed(now) {
+            return;
+        }
+        say_again.from = Some(number);
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::SayAgain),
+            now + SayAgain::AFTER,
+            self.qlog.with_time(now),
+        );
+    }
+
+    /// Kong patch: queues the ends of messages sent [`SayAgain::AFTER`] ago once more, unless they
+    /// are known to have arrived.
+    ///
+    /// The data moves from the old packet to the new one, as it does when a timeout sends it again.
+    fn say_again(&mut self, now: Instant, path_id: PathId) {
+        let Some(path) = self.paths.get_mut(&path_id) else {
+            return;
+        };
+        let Some(from) = path.data.say_again.from.take() else {
+            return;
+        };
+        let rate = path.data.bytes_per_second();
+        let mut left = path.data.say_again.allowance(now, rate);
+        let packets = &mut self.spaces[SpaceId::Data].for_path(path_id).sent_packets;
+        for (number, packet) in packets.iter_from_mut(from) {
+            if !packet.ends_message {
+                continue;
+            }
+            let due = packet.time_sent + SayAgain::AFTER;
+            if due > now {
+                path.data.say_again.from = Some(number);
+                self.timers.set(
+                    Timer::PerPath(path_id, PathTimer::SayAgain),
+                    due,
+                    self.qlog.with_time(now),
+                );
+                break;
+            }
+            packet.ends_message = false;
+            for frame in mem::take(&mut packet.stream_frames) {
+                let bytes = frame.offsets.end - frame.offsets.start;
+                if bytes <= left && self.streams.ends_message(&frame) {
+                    left -= bytes;
+                    self.streams.retransmit(frame);
+                } else {
+                    packet.stream_frames.push(frame);
+                }
+            }
+        }
+        path.data.say_again.leave(now, left);
+    }
+
     /// Notes that stream data arrived on a path.
     ///
-    /// Data on a path the peer itself marked as a backup means its available path fell silent. The
-    /// two directions of a road mostly fail together, so this side uses the same path for its
-    /// acknowledgements at once, and for its data until it hears from its own available path.
+    /// Data on a path the peer itself marked as a backup means that what the peer sent on its
+    /// available path was not answered. This side's acknowledgements may have been lost instead, so
+    /// they go over the same path as well from now on, besides the usual one. The two directions of
+    /// a road mostly fail together: when the path the peer left is the one this side uses, its data
+    /// takes another one, too, until it hears from its own. A peer that left a different path says
+    /// nothing about this side's.
     fn on_stream_data_over(&mut self, path_id: PathId) {
         if self.path_data(path_id).remote_status() != Some(PathStatus::Backup) {
             return;
         }
         self.spaces[SpaceId::Data].for_path(path_id).ack_here = true;
         for (id, path) in self.paths.iter_mut() {
-            if *id != path_id && path.data.local_status() == PathStatus::Available {
+            if *id != path_id
+                && path.data.local_status() == PathStatus::Available
+                && path.data.remote_status() != Some(PathStatus::Backup)
+            {
                 path.data.peer_left = true;
             }
         }
@@ -3633,6 +3813,7 @@ impl Connection {
                 .get(largest_lost)
                 .unwrap()
                 .time_sent;
+            self.path_data_mut(path_id).say_again.on_loss(now);
             let path_stats = self.path_stats.get_mut(path_id);
             path_stats.lost_packets += lost_packets.len() as u64;
             path_stats.lost_bytes += size_of_lost_packets;
@@ -3806,13 +3987,11 @@ impl Connection {
             // between two tail-loss probes so to not do a simple exponential backoff but
             // rather iterate through the probes to compute the capped increment for an
             // exponential backoff at each step.
-            let duration = {
-                let max_ack_delay = if space == SpaceId::Data {
-                    self.ack_frequency.max_ack_delay_for_pto()
-                } else {
-                    Duration::ZERO
-                };
-                let pto_base = path.rtt.pto_base() + max_ack_delay;
+            let duration = if space == SpaceId::Data {
+                let max_ack_delay = self.ack_frequency.max_ack_delay_for_pto();
+                probe_interval(path.rtt.pto_base() + max_ack_delay, pto_count, max_interval)
+            } else {
+                let pto_base = path.rtt.pto_base();
                 let mut duration = pto_base;
                 for i in 1..=pto_count {
                     let exponential_duration = pto_base * 2u32.pow(i.min(MAX_BACKOFF_EXPONENT));
@@ -3831,6 +4010,11 @@ impl Connection {
                 .or(pns.time_of_last_ack_eliciting_packet)
             else {
                 continue;
+            };
+            // A probe that could not be sent moves the next one on as well.
+            let waiting_since = match path.probed_at {
+                Some(probed_at) if pto_count > 0 => waiting_since.max(probed_at),
+                _ => waiting_since,
             };
             let pto = waiting_since + duration;
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
@@ -6297,14 +6481,18 @@ impl Connection {
     /// *path_exclusive_only* means to only build frames which can only be sent on this
     /// *path.  This is used in multipath for backup paths while there is still an active
     /// *path.
+    ///
+    /// With *acks_only* it writes acknowledgements and nothing else.
     fn populate_packet<'a, 'b>(
         &mut self,
         now: Instant,
         space_id: SpaceId,
         path_id: PathId,
         scheduling_info: &PathSchedulingInfo,
+        acks_only: bool,
         builder: &mut PacketBuilder<'a, 'b>,
     ) {
+        let may_ack = !scheduling_info.is_abandoned && self.may_ack(path_id, scheduling_info);
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
@@ -6318,6 +6506,7 @@ impl Connection {
 
         // HANDSHAKE_DONE
         if !is_0rtt
+            && !acks_only
             && !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
@@ -6328,6 +6517,7 @@ impl Connection {
 
         // PING
         if !scheduling_info.is_abandoned
+            && !acks_only
             && mem::replace(&mut space.for_path(path_id).pending_ping, false)
         {
             builder.write_frame(frame::Ping, stats);
@@ -6335,6 +6525,7 @@ impl Connection {
 
         // IMMEDIATE_ACK
         if !scheduling_info.is_abandoned
+            && !acks_only
             && mem::replace(&mut space.for_path(path_id).pending_immediate_ack, false)
         {
             debug_assert_eq!(
@@ -6346,7 +6537,7 @@ impl Connection {
         }
 
         // ACK
-        if !scheduling_info.is_abandoned && scheduling_info.may_ack {
+        if may_ack {
             space.for_path(path_id).ack_here = false;
             for (path_id, pns) in space
                 .number_spaces
@@ -6365,6 +6556,9 @@ impl Connection {
                     space_has_keys,
                 );
             }
+        }
+        if acks_only {
+            return;
         }
 
         // ACK_FREQUENCY
@@ -7574,9 +7768,6 @@ struct PathSchedulingInfo {
     ///
     /// Always true during the handshake.
     status_allows_data: bool,
-    /// Whether acknowledgements may be sent on this path: the one for data, and one the peer
-    /// itself turned to because its other path is silent.
-    may_ack: bool,
     /// Whether the path may send a CONNECTION_CLOSE frame.
     ///
     /// This essentially marks this path as the best validated space ID with a fallback
@@ -7827,6 +8018,25 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
 
+/// The time from one tail-loss probe for data to the next, after `count` of them.
+///
+/// It grows with the silence, by a quarter of it, so a road that comes back is in use again after
+/// at most that much longer. Doubled each time, as in RFC 9002, the interval left a road that had
+/// been silent for 300 ms unused for up to 460 ms more. The probes are two packets each, and past
+/// half a second they come at least 100 ms apart.
+fn probe_interval(pto_base: Duration, count: u32, max_interval: Duration) -> Duration {
+    let mut interval = pto_base;
+    let mut silent = Duration::ZERO;
+    for _ in 0..count {
+        if interval >= max_interval {
+            break;
+        }
+        silent += interval;
+        interval = pto_base.max((silent / 4).min(max_interval));
+    }
+    interval
+}
+
 /// Prevents overflow and improves behavior in extreme circumstances.
 const MAX_BACKOFF_EXPONENT: u32 = 16;
 
@@ -7849,8 +8059,8 @@ const MIN_IDLE_FOR_FAST_PTO: Duration = Duration::from_secs(25);
 /// this value to ensure we have plenty of retransmits before we reach the idle time.
 const MAX_PTO_FAST_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How much of each stream's data in flight goes to another path after a path's first probe
-/// timeout. Covers what people wait for; a transfer that missed one acknowledgement does not
+/// How much of each stream's data in flight goes to another path after each of a path's first two
+/// probe timeouts. Covers what people wait for; a transfer that missed one acknowledgement does not
 /// send everything twice.
 const FIRST_HANDOVER: u64 = 16 * 1024;
 
@@ -7885,6 +8095,8 @@ struct SentFrames {
     /// The packet number of the largest acknowledged packet for each path
     largest_acked: FxHashMap<PathId, u64>,
     stream_frames: StreamMetaVec,
+    /// Kong patch: whether the packet carries the end of a message for the first time
+    ends_message: bool,
     /// Whether the packet contains non-retransmittable frames (like datagrams)
     non_retransmits: bool,
     /// If the datagram containing these frames should be padded to the min MTU
